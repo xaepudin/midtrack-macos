@@ -3,9 +3,8 @@ import Foundation
 import MidtrackKit
 import SwiftUI
 
-/// `Midtrack --check` exercises the pieces the panel depends on and exits, so
-/// the app can be verified without hijacking playback. The render modes turn
-/// SwiftUI surfaces into PNGs for documentation and layout review.
+/// CLI diagnostics (`--check`) and off-screen PNG renderers (`--render-*`) for
+/// visual verification and documentation screenshots.
 enum Diagnostics {
     static func runIfRequested() {
         if let path = value(for: "--render-panel") {
@@ -14,6 +13,10 @@ enum Diagnostics {
         }
         if let path = value(for: "--render-window") {
             MainActor.assumeIsolated { renderWindow(to: URL(fileURLWithPath: path)) }
+            exit(0)
+        }
+        if let path = value(for: "--render-settings") {
+            MainActor.assumeIsolated { renderSettings(to: URL(fileURLWithPath: path)) }
             exit(0)
         }
         if let path = value(for: "--render-onboarding") {
@@ -30,42 +33,61 @@ enum Diagnostics {
         exit(report.passed ? 0 : 1)
     }
 
-    // MARK: - Renders
+    // MARK: - Off-Screen Renders
 
-    /// `--render-panel <file.png>` photographs the menu bar panel. Handy for
-    /// reviewing a layout change without hunting for the status item — which
-    /// matters here, because menu bar managers (Ice, Bartender) routinely file
-    /// new items away in their hidden section.
     @MainActor
     private static func renderPanel(to url: URL) {
         let model = stagedModel()
-        let content = PanelView(model: model, nowPlaying: model.nowPlaying, status: model.status)
+        let content = PanelView(model: model, nowPlaying: model.nowPlaying)
             .background(Color(nsColor: .windowBackgroundColor))
         let forcedHeight = value(for: "--height").flatMap(Double.init)
         let root = forcedHeight.map { height in
-            AnyView(content.frame(width: 420, height: height, alignment: .top))
+            AnyView(content.frame(width: 352, height: height, alignment: .top))
         } ?? AnyView(content)
         render(root: root,
-               size: CGSize(width: 420, height: forcedHeight ?? 640),
+               size: CGSize(width: 352, height: forcedHeight ?? 520),
                fitsHeight: forcedHeight == nil,
+               styleMask: [.borderless],
                to: url)
     }
 
-    /// `--render-window <file.png>` photographs the conventional window.
-    /// `--tab control|players|diagnostics|settings|about` chooses the sidebar
-    /// selection; `--appearance dark|light` pins the appearance for docs.
     @MainActor
     private static func renderWindow(to url: URL) {
         let model = stagedModel()
-        let tab = value(for: "--tab").flatMap(MainTab.init(rawValue:)) ?? .control
-        let content = MainWindowView(model: model,
-                                     nowPlaying: model.nowPlaying,
-                                     status: model.status,
-                                     suppressWelcome: true,
-                                     initialTab: tab)
+        let section = value(for: "--tab").flatMap(MainSection.init(cliName:)) ?? .overview
+        let content = MainWindowView(
+            model: model,
+            nowPlaying: model.nowPlaying,
+            suppressWelcome: true,
+            initialSection: section
+        )
         render(root: AnyView(content),
-               size: CGSize(width: 1120, height: 720),
+               size: CGSize(width: 780, height: 660),
                fitsHeight: false,
+               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+               to: url)
+    }
+
+    @MainActor
+    private static func renderSettings(to url: URL) {
+        let model = stagedModel()
+        let content = SettingsView(model: model)
+        render(root: AnyView(content),
+               size: CGSize(width: 500, height: 500),
+               fitsHeight: false,
+               styleMask: [.titled, .closable],
+               to: url)
+    }
+
+    @MainActor
+    private static func renderOnboarding(to url: URL) {
+        let model = stagedModel()
+        let content = OnboardingView(model: model)
+            .background(Color(nsColor: .windowBackgroundColor))
+        render(root: AnyView(content),
+               size: CGSize(width: 490, height: 540),
+               fitsHeight: true,
+               styleMask: [.borderless],
                to: url)
     }
 
@@ -78,20 +100,6 @@ enum Diagnostics {
         return model
     }
 
-    /// `--render-onboarding <file.png>` photographs the first-run sheet.
-    @MainActor
-    private static func renderOnboarding(to url: URL) {
-        let model = stagedModel()
-        let content = OnboardingView(model: model)
-            .background(Color(nsColor: .windowBackgroundColor))
-        render(root: AnyView(content),
-               size: CGSize(width: 600, height: 640),
-               fitsHeight: true,
-               to: url)
-    }
-
-    /// `--render-menubar-icon <file.png>` renders the template menu bar mark at
-    /// 8x on a neutral background, so its silhouette can be reviewed.
     @MainActor
     private static func renderMenuBarIcon(to url: URL) {
         let size = NSSize(width: 180, height: 180)
@@ -119,28 +127,26 @@ enum Diagnostics {
         }
     }
 
-    /// Hosts a SwiftUI view in a real off-screen window and captures it with
-    /// `cacheDisplay`, so AppKit draws the sliders, pickers, and switches itself
-    /// instead of leaving placeholder glyphs.
     @MainActor
     private static func render(root: AnyView,
                                size: CGSize,
                                fitsHeight: Bool,
+                               styleMask: NSWindow.StyleMask,
                                to url: URL) {
         let host = NSHostingView(rootView: root)
         host.frame = NSRect(origin: .zero, size: size)
         let window = NSWindow(contentRect: host.frame,
-                              styleMask: [.borderless],
+                              styleMask: styleMask,
                               backing: .buffered,
                               defer: false)
         window.contentView = host
         window.backgroundColor = .windowBackgroundColor
+        window.toolbarStyle = .unified
         switch value(for: "--appearance") {
         case "dark": window.appearance = NSAppearance(named: .darkAqua)
         case "light": window.appearance = NSAppearance(named: .aqua)
         default: break
         }
-        // Far off any display, so nothing flashes on screen while this runs.
         window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -157,18 +163,23 @@ enum Diagnostics {
             }
         }
 
-        guard let representation = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+        // Capture the window's content frame (or full frame view when titled so the
+        // unified toolbar and traffic lights are visible in window screenshots).
+        let targetView: NSView = styleMask.contains(.titled)
+            ? (window.contentView?.superview ?? host)
+            : host
+        guard let representation = targetView.bitmapImageRepForCachingDisplay(in: targetView.bounds) else {
             print("could not render \(url.lastPathComponent)")
             return
         }
-        host.cacheDisplay(in: host.bounds, to: representation)
+        targetView.cacheDisplay(in: targetView.bounds, to: representation)
         guard let png = representation.representation(using: .png, properties: [:]) else {
             print("could not encode \(url.lastPathComponent)")
             return
         }
         do {
             try png.write(to: url)
-            print("wrote \(url.path) (\(Int(host.bounds.width))x\(Int(host.bounds.height)))")
+            print("wrote \(url.path) (\(Int(targetView.bounds.width))x\(Int(targetView.bounds.height)))")
         } catch {
             print("could not write \(url.path): \(error.localizedDescription)")
         }
@@ -213,14 +224,13 @@ enum Diagnostics {
 
     private static let timeout: TimeInterval = 6
 
-    /// Runs the reader once and returns its first snapshot line.
     private static func firstSnapshot(script: URL) -> JXAReader.Snapshot? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-l", "JavaScript", script.path]
         let pipe = Pipe()
         process.standardOutput = pipe
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
         do { try process.run() } catch { return nil }
         defer { process.terminate() }
 

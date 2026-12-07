@@ -6,180 +6,107 @@
 
 **Skip to the good part — automatically.**
 
-Midtrack is a small macOS menu bar app for radio-style listening. It watches the
-system Now Playing session — YouTube Music in a browser, Spotify, Apple Music,
-Cog, mpv, or anything else that publishes to Now Playing — and jumps each new
-track to the spot you choose.
-
-A quick menu bar panel and a full window for everything else:
+Midtrack is a lightweight macOS menu bar utility for radio-style listening. It watches the system Now Playing session across any compatible player — YouTube Music, Spotify, Apple Music, Cog, mpv, or browser tabs — and jumps every new track straight to the moment you choose.
 
 <p>
-  <img src="docs/midtrack-window.png" width="62%" alt="The Midtrack main window">
-  <img src="docs/midtrack-panel.png" width="30%" alt="The Midtrack menu bar panel">
+  <img src="docs/midtrack-window.png" width="64%" alt="Midtrack main window">
+  <img src="docs/midtrack-panel.png" width="32%" alt="Midtrack menu bar popover">
 </p>
 
-## Install
+## Requirements & Install
 
-Midtrack requires **macOS 15 or later**.
+Midtrack requires **macOS 15 (Sequoia) or later**.
 
-1. Download the latest `.dmg` from
-   [Releases](https://github.com/xaepudin/midtrack-macos/releases/latest).
-2. Open the disk image and drag **Midtrack** into **Applications**.
-3. Launch it. The first launch shows a short welcome sheet; afterwards Midtrack
-   lives in the menu bar and opens its main window at launch.
+1. Download the latest `.dmg` from [Releases](https://github.com/xaepudin/midtrack-macos/releases/latest).
+2. Drag **Midtrack** into **Applications** and open it.
+3. Complete the brief welcome sheet. Afterward, Midtrack runs quietly in your menu bar whenever the main window is closed.
 
-The release is ad-hoc signed, not notarized — Midtrack uses a private macOS API
-and is not distributed through the App Store. If macOS blocks the first launch,
-right-click the app and choose **Open**, or run:
+> **First-launch Gatekeeper note:** Midtrack uses Apple's private `MediaRemote` framework, so it is ad-hoc signed rather than notarized for the App Store. If macOS blocks launch, right-click **Midtrack.app → Open**, or run:
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/Midtrack.app
+> ```
 
-```bash
-xattr -dr com.apple.quarantine /Applications/Midtrack.app
-```
+To start automatically when you sign in, open **Settings (`⌘,`) › General** and turn on **Launch Midtrack at login**.
 
-To start Midtrack automatically, add it in **System Settings › General › Login
-Items** (choose `Applications/Midtrack.app`, not the source launcher).
+## How It Works
 
-## First launch
+When Midtrack starts (or resumes from pause), whatever is currently playing acts as a **baseline** and is left untouched. From the next track onward, Midtrack jumps each new track according to your rule:
 
-The menu bar shows the Midtrack waveform mark. The first track it sees is only a
-**baseline** and is never jumped. From the next track on, every new track gets
-its jump.
+- **Time** — jump to a fixed timestamp (e.g. `1:30`). When guardrails are off, Time mode jumps immediately as soon as the new title appears without waiting for duration metadata.
+- **Percent** — land at the same relative position in every track (e.g. `25%`).
+- **Random** — pick a fresh spot inside a customizable percentage window using a two-handle range slider (handles can cross freely).
 
-Closing the main window removes Midtrack from the Dock and ⌘-Tab but keeps it
-watching in the menu bar. Use **Quit Midtrack** in the menu bar panel to exit.
+Each mode includes one-click **preset chips** for quick adjustments.
 
-## Using Midtrack
+### Menu Bar Popover
 
-### The menu bar panel
+Click the waveform mark in the menu bar for fast, everyday control:
 
-Click the waveform icon. The panel shows:
+- Master **Watching / Paused** switch
+- **Now Playing** deck with a **1-click Active / Ignore player chip**, interactive **scrubbable timeline** showing the jump target/window, and **Jump Now**
+- Mode switcher, slider, and presets
+- Direct links to **Open Midtrack**, **Settings… (`⌘,`)**, and **Quit (`⌘Q`)**
 
-- **Status and pause** — the master switch. Pausing still tracks track changes,
-  so starting again mid-song never yanks the track that is playing.
-- **Now playing** — title, artist, player, position, and the next jump target.
-- **Jump now** — applies the rule to the song already playing. It is disabled
-  while paused or when nothing is playing.
-- **Jump target** — Time, Percent, or Random.
-- **Random window** — one two-handle slider. Drag either handle; the handles may
-  cross, and the window is always the range between them.
-- **Also seek on natural end** — off means only tracks you skipped to are
-  jumped; tracks that ended by themselves are left alone.
-- **Players to ignore** — always visible. Ticked players are excluded; see below.
-- **Open Midtrack** and **Quit Midtrack**.
+### Main Window
 
-Guardrails and Settings live in the main window, not the panel.
-
-### The main window
-
-| Tab | What it is for |
+| Section | What it does |
 | --- | --- |
-| **Control** | Status, now playing, jump target, guardrails, and the active rule |
-| **Players** | Every player seen holding Now Playing, with its ignore tick |
-| **Diagnostics** | Live status, the log, a copyable report, and the `--check` command |
-| **Settings** | Window behaviour, the welcome sheet, log access, version |
-| **About** | Version, repository, issue tracker, and licence |
+| **Overview** | Live scrubbable Now Playing deck, Jump Target & presets, natural-end toggle, and opt-in **Guardrails** |
+| **Players** | Detected apps with real macOS icons, intuitive **Active** switches (ON = jump, OFF = ignore), and **Add App…** to pre-ignore apps before they play |
+| **Activity** | Live, filterable feed (`All / Jumped / Skipped`) of every jump, baseline, skip reason, and ignored session |
 
-The Control tab is the same surface as the menu bar panel, with Guardrails added.
+![Midtrack Players section](docs/midtrack-players.png)
 
-### Choosing where to jump
+### Guardrails
 
-- **Time** — a fixed offset, e.g. always jump to 1:30.
-- **Percent** — a fraction of every track, e.g. always jump to 20%.
-- **Random** — a fresh spot inside a window for every track. Drag either end of
-  the two-handle slider; the handles may cross and the window is always read as
-  the ordered range between them.
+Guardrails live in **Overview** and are off by default. Turn them on to apply:
 
-**Guardrails** are off by default and live in the main window. Turn on
-**Enable guardrails** to apply:
+- **Minimum track length** — skip short clips, intros, jingles, or ads.
+- **Maximum jump ceiling** — cap how deep into a song a jump can land so you never drop into the outro.
 
-- **Min length** — skip short items such as ads, jingles, or 26-second videos.
-- **Max jump** — never land past a percentage of the track, so a long jump
-  cannot drop you into the outro.
+Live streams and items without duration metadata are never jumped in Percent/Random mode (or in Time mode while guardrails are active).
 
-While guardrails are off, both sliders are locked and ignored. A track with no
-known length — a live stream, an ad, or a video with no duration — is never
-jumped either way.
+### Keyboard Shortcuts
 
-## Players to ignore
+| Action | Shortcut |
+| --- | --- |
+| Pause / Resume Midtrack | `⌘P` |
+| Jump Now | `⌘J` |
+| Switch to Time / Percent / Random | `⌘1` / `⌘2` / `⌘3` |
+| Toggle Guardrails | `⇧⌘G` |
+| Settings | `⌘,` |
+| Quit Midtrack | `⌘Q` |
 
-This list is a **deny-list**, not an allow-list. Ticking a player excludes it:
+## Good to Know
 
-- **Ticked = ignored.** Midtrack never jumps a track published by that player,
-  and that player's session never becomes the baseline. **Jump now** refuses an
-  ignored player too.
-- **Unticked = jumped normally.** The player can own the Now Playing session,
-  become the baseline, and have its new tracks jumped.
-- The player currently holding the session is marked **playing now**.
-- A player only appears after it has published a session at least once. Use
-  **Refresh** on the Players tab to re-read the list.
-- A session with no player name cannot be matched, so it is never ignored.
-
-![The Players to ignore tab](docs/midtrack-players.png)
-
-## Good to know
-
-- **The first track is a baseline.** Midtrack never jumps the song that was
-  already playing when it started or when you enabled it.
-- **The same track is not jumped twice within 30 seconds.** Replaying a song
-  later still gets its jump.
-- **Two players can share the session.** When a browser tab takes Now Playing
-  and gives it back, the ignore list and the position guard keep the song from
-  being jumped a second time.
-- **Chrome can freeze its media updates** while a tab is heavily backgrounded.
-  Midtrack keeps the last known state and catches up when Chrome resumes.
-- **Midtrack does not capture audio.** It reads now-playing metadata and writes
-  a playback position; it does not record, play, or analyse sound.
+- **Pausing preserves your baseline.** Resuming Midtrack mid-song never yanks the track currently playing.
+- **Ignored apps stay out of the way.** Turning a player off in **Players** (or clicking its chip in Now Playing) stops Midtrack from jumping it *and* prevents browser videos from disturbing your music session's baseline.
+- **No double jumps.** The same track is not jumped twice within 30 seconds, and manual skips that land past your target are left alone.
 
 ## Troubleshooting
 
-- **The menu bar icon is missing.** Menu bar managers such as Ice or Bartender
-  may file new items under *Hidden*. Drag the Midtrack mark into *Visible* in
-  their layout editor.
-- **Nothing is playing / no jump.** Start playback in any player, then check the
-  panel's status line. The Diagnostics tab shows the reader state.
-- **It says “guardrails off”.** That is the default. Turn guardrails on in the
-  main window's Control tab if you want the limits.
-- **The song is shorter than the minimum.** With guardrails on, short clips are
-  skipped deliberately.
-- **The app is blocked by macOS.** See the Gatekeeper step under Install.
-- **Something else.** Open **Diagnostics › Copy Report** and attach it to an
-  issue at <https://github.com/xaepudin/midtrack-macos/issues>. The log lives at
-  `~/Library/Logs/Midtrack/app.log`.
-
-More detail: [docs/diagnostics.md](docs/diagnostics.md).
+- **Menu bar icon hidden:** Menu bar managers (Ice, Bartender) often place newly installed icons in their hidden section. Move Midtrack to *Visible* in your manager's settings.
+- **Nothing jumps:** Check **Activity** in the main window — every skip records a plain-English reason (baseline, ignored player, under minimum length, natural-end disabled, etc.).
+- **Diagnostics & bug reports:** Open **Settings (`⌘,`) › Diagnostics** to inspect reader and MediaRemote health, open `~/Library/Logs/Midtrack/app.log`, or click **Copy Report** and attach it to a [GitHub issue](https://github.com/xaepudin/midtrack-macos/issues).
 
 ## Privacy
 
-Midtrack has no account, no network code, and no telemetry. It reads the system
-Now Playing session through `osascript` and writes the new position through
-Apple's private `MediaRemote` API. Audio never leaves the Mac. Settings and logs
-stay on the machine.
+Midtrack runs completely locally with zero network code, accounts, or telemetry. It reads Now Playing metadata via Apple-signed `osascript` and sets playback position through `MediaRemote` — audio is never captured or analyzed.
 
 ## Uninstall
 
-1. Quit Midtrack from the menu bar panel.
-2. Delete `Applications/Midtrack.app`.
-3. Optionally remove `~/Library/Preferences/com.xaepudin.midtrack.plist` and
-   `~/Library/Logs/Midtrack/`.
+1. Choose **Quit** from the menu bar popover (`⌘Q`).
+2. Delete `/Applications/Midtrack.app`.
+3. Optionally remove `~/Library/Preferences/com.xaepudin.midtrack.plist` and `~/Library/Logs/Midtrack/`.
+
+## Development & Docs
+
+- [Architecture & Watcher Rules](docs/architecture.md)
+- [Building, Testing & Releases](docs/development.md)
+- [Changelog](CHANGELOG.md)
 
 ## License
 
-Midtrack is free software, licensed under **GPL-3.0-only**. See [LICENSE](LICENSE).
+Licensed under **GPL-3.0-only**. See [LICENSE](LICENSE).
 
-Copyright © 2026 Asep Saepudin.
-
-The app is an independent project. It uses the private `MediaRemote` framework
-and is not affiliated with Apple, Google, YouTube, Spotify, or any player vendor.
-
-## Development
-
-The end-user README stays here; build instructions, architecture, diagnostics,
-and release notes live in [docs/](docs/README.md).
-
-- [Building and testing](docs/building.md)
-- [Architecture and watcher rules](docs/architecture.md)
-- [Diagnostics](docs/diagnostics.md)
-- [Release pipeline](docs/release.md)
-- [Changelog](CHANGELOG.md)
-
-Repository: <https://github.com/xaepudin/midtrack-macos>
+Copyright © 2026 Asep Saepudin. Midtrack is an independent project and is not affiliated with Apple, Google, YouTube, Spotify, or any media player vendor.

@@ -1,8 +1,8 @@
 import AppKit
 
-/// The menu bar mark, drawn from the same idea as the app icon: a small
-/// waveform bisected by the midpoint marker. It is a template image, so macOS
-/// tints it for light and dark menu bars.
+/// Monochrome template mark for the menu bar: a waveform bisected by a taller
+/// midpoint needle, echoing the app icon.
+@MainActor
 enum MenuBarIcon {
     static let image: NSImage = {
         let size = NSSize(width: 18, height: 18)
@@ -26,8 +26,6 @@ enum MenuBarIcon {
                              yRadius: barWidth / 2).fill()
             }
 
-            // The midpoint marker, taller than the waveform — the monochrome
-            // echo of the orange line in the app icon.
             let marker = NSRect(x: rect.midX - barWidth / 2,
                                 y: 1.25,
                                 width: barWidth,
