@@ -2,20 +2,22 @@ import Foundation
 
 /// Decides when a track change deserves a seek.
 ///
-/// The rules mirror the Android app: baseline whatever is playing at launch, wait
-/// for a length before jumping, never seek the same track twice, honour the
-/// guardrails and per-player rules, and only trust a position that clearly
+/// The rules baseline whatever is playing at launch, wait for a length before
+/// jumping, never seek the same track twice inside the dedup window, honour the
+/// guardrails and player deny-list, and only trust a position that clearly
 /// belongs to the new track.
 public final class Watcher {
     public typealias Snapshot = JXAReader.Snapshot
 
-    /// Called after a successful jump.
+    /// Called after a successful jump (automatic or manual).
     public var onSeek: ((String, Double) -> Void)?
-    /// Human-readable narration of every decision, shown in the panel and logged.
+    /// Structured event emitted on every decision for UI, Activity history, and logs.
+    public var onEvent: ((WatcherEvent) -> Void)?
+    /// Human-readable log line for every decision.
     public var onState: ((String) -> Void)?
 
-    /// Injected so tests can observe the decisions without touching the real
-    /// private API, the clock or the user's preferences.
+    /// Injected so tests can observe decisions without touching the real
+    /// private API, the clock, or user preferences.
     public var seek: (Double) -> Bool = { MediaRemote.seek(to: $0) }
     public var settings: () -> SeekSettings = { .current }
     public var isEnabled: () -> Bool = { Prefs.enabled }
@@ -26,17 +28,17 @@ public final class Watcher {
         Prefs.lastJumpAt = target
     }
 
-    /// Reader ticks without media before the baseline is dropped. At the reader's
-    /// ~0.15 s effective cadence, 30 ticks is roughly 4.5 s of real silence.
-    public var noMediaResetTicks = 30
+    /// Wall-clock silence duration before the baseline is dropped. Decoupled from
+    /// polling frequency so adaptive reader throttling never changes behavior.
+    public var noMediaResetInterval: TimeInterval = 4.5
     /// How far past the target a trusted position may be before a manual skip is
     /// left alone instead of being yanked backwards.
     public var pastMargin: TimeInterval = 5
-    /// The same track is not jumped twice inside this window (Android uses the
-    /// same 30 s). It catches a track change reported twice a moment apart — a
-    /// session handed back and forth is dealt with by the ignore list and by the
-    /// position guard, not by remembering every track ever jumped to.
+    /// The same track is not jumped twice inside this window.
     public var dedupWindow: TimeInterval = 30
+    /// A metadata re-post carrying the same title this soon after the baseline is
+    /// the same track, not a new one.
+    public var baselineAbsorbWindow: TimeInterval = 3
 
     private var lastKey: String?
     private var lastElapsed = 0.0
@@ -44,34 +46,35 @@ public final class Watcher {
     private var pendingKey: String?
     private var pendingAutoNext = false
     private var pendingPreviousPosition = 0.0
-    private var noMediaStreak = 0
+    private var noMediaSince: Date?
     private var ignoredPlayer: String?
     private var lastSeekKey: String?
+    private var lastSeekTitle: String?
+    private var lastSeekHadEmptyArtist = false
     private var lastSeekAt = Date.distantPast
     private var baselineTitle: String?
     private var baselineAt = Date.distantPast
 
-    /// A metadata re-post carrying the same title this soon after the baseline is
-    /// the same track, not a new one. Players publish a half-populated snapshot
-    /// first (title before artist, or a provisional length), and the next line
-    /// used to look like a brand-new track — which is how a jump could land a
-    /// fifth of a second after launch. Android absorbs the same 3 s window.
-    public var baselineAbsorbWindow: TimeInterval = 3
-
     public init() {}
 
     public func tick(_ snapshot: Snapshot?) {
+        let currentTime = now()
+
         guard let snapshot, let key = snapshot.identity else {
             // Players (Chrome especially) briefly drop their now-playing session
-            // during track transitions. Do not reset the baseline on transient
-            // gaps — only after a few seconds of silence, so that the next track
-            // still counts as a change and gets its jump.
-            noMediaStreak += 1
-            if noMediaStreak == 1, lastKey != nil {
-                onState?("No media… (keeping baseline)")
+            // during track transitions. Keep the baseline across brief gaps and
+            // only reset once silence exceeds `noMediaResetInterval`.
+            if noMediaSince == nil {
+                noMediaSince = currentTime
+                if lastKey != nil {
+                    emit(.mediaGapKeepingBaseline)
+                }
             }
-            if noMediaStreak >= noMediaResetTicks {
-                if lastKey != nil { onState?("No media playing (baseline reset)") }
+            if let silenceStart = noMediaSince,
+               currentTime.timeIntervalSince(silenceStart) >= noMediaResetInterval {
+                if lastKey != nil {
+                    emit(.baselineReset)
+                }
                 lastKey = nil
                 pendingKey = nil
                 baselineTitle = nil
@@ -79,17 +82,14 @@ public final class Watcher {
             return
         }
 
-        noMediaStreak = 0
-        let appLabel = snapshot.app ?? ""
+        noMediaSince = nil
 
-        // On the deny-list: ignore the session outright, and deliberately without
-        // touching the baseline. That is what keeps a browser tab's video from
-        // becoming the track we came from — and so from making the song that is
-        // still playing look like a brand-new one when the session returns.
+        // On the deny-list: ignore the session outright without touching the
+        // baseline so a browser video never makes the real song look new again.
         guard !ignoresPlayer(snapshot.app) else {
             if ignoredPlayer != snapshot.app {
                 ignoredPlayer = snapshot.app
-                onState?("Ignoring \(snapshot.app ?? "a session with no player name") — on the ignore list")
+                emit(.ignoredPlayer(app: snapshot.app))
             }
             return
         }
@@ -109,8 +109,8 @@ public final class Watcher {
             lastElapsed = snapshot.elapsed
             lastDuration = snapshot.duration
             baselineTitle = snapshot.title
-            baselineAt = now()
-            onState?("Watching \(appLabel) · \(snapshot.title ?? "") (baseline)")
+            baselineAt = currentTime
+            emit(.baseline(title: snapshot.title ?? "", artist: snapshot.artist, app: snapshot.app))
             return
         }
 
@@ -120,14 +120,13 @@ public final class Watcher {
             return
         }
 
-        // Absorb a re-post of the baseline track, the way Android does: same
-        // title, moments after the baseline — the identity churned (the artist
-        // showed up, the length was corrected), the track did not change.
-        if snapshot.title == baselineTitle, now().timeIntervalSince(baselineAt) < baselineAbsorbWindow {
+        // Absorb a re-post of the baseline track right after launch when fuller
+        // metadata (artist or corrected duration) arrives a moment later.
+        if snapshot.title == baselineTitle, currentTime.timeIntervalSince(baselineAt) < baselineAbsorbWindow {
             lastKey = key
             lastElapsed = snapshot.elapsed
             lastDuration = snapshot.duration
-            onState?("Same track re-posted right after the baseline — absorbing (\(snapshot.title ?? ""))")
+            emit(.absorbedRepost(title: snapshot.title ?? ""))
             return
         }
 
@@ -135,26 +134,39 @@ public final class Watcher {
         // one the user skipped away from.
         let autoNext = lastDuration > 0 && lastElapsed >= lastDuration - 3.0
         let previousPosition = lastElapsed
-        if !SeekLogic.hasLength(snapshot.duration) {
+        let rule = settings()
+        if !SeekLogic.hasLength(snapshot.duration) && !SeekLogic.canSeekWithoutDuration(rule) {
             pendingKey = key
             pendingAutoNext = autoNext
             pendingPreviousPosition = previousPosition
             lastKey = key
             lastElapsed = snapshot.elapsed
-            onState?("Track change: \(snapshot.title ?? "?") (waiting for duration)")
+            emit(.waitingForDuration(title: snapshot.title ?? "?", app: snapshot.app))
             return
         }
         lastKey = key
         doSeek(snapshot, autoNext: autoNext, previousPosition: previousPosition)
     }
 
-    /// The panel's "Jump now": applies the rule to the song already playing, the
-    /// way the Android app's notification button does.
-    ///
-    /// The minimum-length guardrail and the per-track dedup are deliberately
-    /// bypassed — pressing the button is an explicit "do it anyway" — but a track
-    /// with no known length is still refused, because no target can stay clear of
-    /// the end. Returns the narration it posted.
+    /// Evaluates whether "Jump now" can run on `snapshot`, so the UI can reflect
+    /// availability and show an accurate explanation before the user clicks.
+    public func jumpEligibility(for snapshot: Snapshot?) -> JumpEligibility {
+        guard isEnabled() else { return .paused }
+        guard let snapshot, snapshot.identity != nil else { return .noMedia }
+        if ignoresPlayer(snapshot.app) {
+            return .ignoredPlayer(snapshot.app ?? "That player")
+        }
+        var rule = settings()
+        rule.minDurationSeconds = 0
+        guard SeekLogic.hasLength(snapshot.duration) || SeekLogic.canSeekWithoutDuration(rule) else {
+            return .unknownDuration
+        }
+        return .ready
+    }
+
+    /// Applies the rule to the song already playing. Bypasses dedup and min-length
+    /// guardrail, but still respects pause state, player ignore list, unknown length
+    /// (unless in Time mode without max-jump ceiling), and max-jump ceiling.
     @discardableResult
     public func jumpNow(_ snapshot: Snapshot?) -> String {
         guard let snapshot, let key = snapshot.identity, let title = snapshot.title else {
@@ -164,36 +176,52 @@ public final class Watcher {
         guard !ignoresPlayer(snapshot.app) else {
             return "\(snapshot.app ?? "That player") is on the ignore list."
         }
-        guard SeekLogic.hasLength(snapshot.duration) else {
-            return "No jump: track length unknown (live stream, ad, or no duration metadata)"
-        }
         var rule = settings()
         rule.minDurationSeconds = 0
+        guard SeekLogic.hasLength(snapshot.duration) || SeekLogic.canSeekWithoutDuration(rule) else {
+            return "No jump: track length unknown (live stream, ad, or no duration metadata)"
+        }
         guard let target = SeekLogic.computeTarget(duration: snapshot.duration, settings: rule) else {
             return "No jump: the rule has no usable target."
         }
 
         _ = seek(target)
         lastSeekKey = key
+        lastSeekTitle = title
+        lastSeekHadEmptyArtist = (snapshot.artist ?? "").isEmpty
         lastSeekAt = now()
         recordJump(title, target)
         onSeek?(title, target)
-        let message = "SEEK (manual) \(title) → \(SeekLogic.format(target)) "
-            + "(dur \(Int(snapshot.duration))s, was \(Int(snapshot.elapsed))s)"
-        onState?(message)
-        return message
+        let event = WatcherEvent.jumped(
+            title: title,
+            artist: snapshot.artist,
+            app: snapshot.app,
+            target: target,
+            duration: snapshot.duration,
+            previousElapsed: snapshot.elapsed,
+            manual: true
+        )
+        emit(event)
+        return event.logMessage
+    }
+
+    /// Direct interactive scrub on the timeline to an explicit position in seconds.
+    @discardableResult
+    public func seekManual(to seconds: Double, snapshot: Snapshot?) -> Bool {
+        guard let snapshot, SeekLogic.hasLength(snapshot.duration) else { return false }
+        let clamped = min(max(seconds, 0), max(0, snapshot.duration - 1))
+        return seek(clamped)
     }
 
     private func doSeek(_ snapshot: Snapshot, autoNext: Bool, previousPosition: Double) {
         guard let key = snapshot.identity else { return }
-        let player = snapshot.app
         let title = snapshot.title ?? "?"
 
-        // Master switch off: the baseline keeps tracking, so re-enabling mid-song
-        // will not yank the current track — only the next change triggers a jump.
+        // Master switch off: keep tracking the baseline so re-enabling mid-song
+        // does not yank the current track.
         guard isEnabled() else {
             remember(snapshot)
-            onState?("Track change: \(title) — seek is off")
+            emit(.skipped(title: title, artist: snapshot.artist, app: snapshot.app, reason: .seekDisabled))
             return
         }
 
@@ -201,61 +229,90 @@ public final class Watcher {
 
         if autoNext, !rule.seekOnAutoNext {
             remember(snapshot)
-            onState?("Track change: \(title) — auto-next seek is off")
+            emit(.skipped(title: title, artist: snapshot.artist, app: snapshot.app, reason: .autoNextDisabled))
             return
         }
 
-        if let reason = SeekLogic.skipReason(duration: snapshot.duration, settings: rule) {
+        if !SeekLogic.hasLength(snapshot.duration) && !SeekLogic.canSeekWithoutDuration(rule) {
             remember(snapshot)
-            onState?("Track change: \(title) — no jump: \(reason)")
+            emit(.skipped(title: title, artist: snapshot.artist, app: snapshot.app, reason: .unknownLength))
             return
         }
 
-        if key == lastSeekKey, now().timeIntervalSince(lastSeekAt) < dedupWindow {
+        if SeekLogic.hasLength(snapshot.duration),
+           rule.guardrailsEnabled,
+           rule.minDurationSeconds > 0,
+           snapshot.duration < Double(rule.minDurationSeconds) {
             remember(snapshot)
-            onState?("Track change: \(title) (dedup — already seeked)")
+            emit(.skipped(
+                title: title,
+                artist: snapshot.artist,
+                app: snapshot.app,
+                reason: .tooShort(duration: snapshot.duration, minimum: rule.minDurationSeconds)
+            ))
+            return
+        }
+
+        let isSameTrackRepost = lastSeekHadEmptyArtist
+            && snapshot.title == lastSeekTitle
+            && !(snapshot.artist ?? "").isEmpty
+        if (key == lastSeekKey || isSameTrackRepost), now().timeIntervalSince(lastSeekAt) < dedupWindow {
+            lastSeekKey = key
+            if isSameTrackRepost { lastSeekHadEmptyArtist = false }
+            remember(snapshot)
+            emit(.skipped(title: title, artist: snapshot.artist, app: snapshot.app, reason: .duplicateWithinWindow))
             return
         }
 
         guard let target = SeekLogic.computeTarget(duration: snapshot.duration, settings: rule) else {
             remember(snapshot)
+            emit(.skipped(title: title, artist: snapshot.artist, app: snapshot.app, reason: .noUsableTarget))
             return
         }
 
-        // "Already past the spot" — only for a manual skip, and only when the
-        // position clearly belongs to the new track. A natural end leaves the
-        // previous track's position behind and a paused skip leaves the pause
-        // point, so in both cases the number says nothing about the new track.
         if !autoNext, positionBelongsToNewTrack(snapshot, previousPosition: previousPosition),
            snapshot.elapsed > target + pastMargin {
             remember(snapshot)
-            onState?("Track change: \(title) — skip (already at \(Int(snapshot.elapsed))s > target \(Int(target))s)")
+            emit(.skipped(
+                title: title,
+                artist: snapshot.artist,
+                app: snapshot.app,
+                reason: .alreadyPastTarget(elapsed: snapshot.elapsed, target: target)
+            ))
             return
         }
 
         _ = seek(target)
         lastSeekKey = key
+        lastSeekTitle = title
+        lastSeekHadEmptyArtist = (snapshot.artist ?? "").isEmpty
         lastSeekAt = now()
         remember(snapshot)
         recordJump(title, target)
         onSeek?(title, target)
-        onState?("SEEK \(title) → \(SeekLogic.format(target)) "
-            + "(dur \(Int(snapshot.duration))s, was \(Int(snapshot.elapsed))s) [\(player ?? "")]")
+        emit(.jumped(
+            title: title,
+            artist: snapshot.artist,
+            app: snapshot.app,
+            target: target,
+            duration: snapshot.duration,
+            previousElapsed: snapshot.elapsed,
+            manual: false
+        ))
     }
 
-    /// Android's staleness test, expressed with the values MediaRemote gives us:
-    /// a position that did not move since the change — or that does not fit inside
-    /// the track at all — cannot be evidence that the new song is past the target.
+    private func emit(_ event: WatcherEvent) {
+        onEvent?(event)
+        onState?(event.logMessage)
+    }
+
     private func positionBelongsToNewTrack(_ snapshot: Snapshot, previousPosition: Double) -> Bool {
         guard snapshot.elapsed >= 0, snapshot.elapsed <= snapshot.duration else { return false }
         return abs(snapshot.elapsed - previousPosition) > 1
     }
 
-    /// The position of the track that just changed becomes the baseline for
-    /// deciding whether the *next* change was a natural end or a manual skip.
     private func remember(_ snapshot: Snapshot) {
         lastElapsed = snapshot.elapsed
         lastDuration = snapshot.duration
     }
-
 }

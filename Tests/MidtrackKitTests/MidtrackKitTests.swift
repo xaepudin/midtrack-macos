@@ -178,6 +178,69 @@ final class SeekLogicTests: XCTestCase {
         XCTAssertFalse(Prefs.guardrailsEnabled)
         XCTAssertEqual(Prefs.minDurationSeconds, 90)
         XCTAssertEqual(Prefs.maxTargetPercent, 80)
+        XCTAssertFalse(Prefs.openWindowOnLaunch)
+    }
+
+    func testRemovingSeenPlayerAlsoClearsIgnoreState() {
+        Prefs.rememberPlayer("Google Chrome")
+        Prefs.ignoredPlayers = ["Google Chrome"]
+        Prefs.removeSeenPlayer("Google Chrome")
+
+        XCTAssertFalse(Prefs.seenPlayers.contains("Google Chrome"))
+        XCTAssertFalse(Prefs.ignoresPlayer("Google Chrome"))
+    }
+
+    func testResetRuleToDefaultsRestoresRuleButKeepsIgnoreList() {
+        Prefs.mode = .absolute
+        Prefs.absoluteSeconds = 45
+        Prefs.guardrailsEnabled = true
+        Prefs.ignoredPlayers = ["Google Chrome"]
+
+        Prefs.resetRuleToDefaults()
+
+        XCTAssertEqual(Prefs.settings, Prefs.defaultSettings)
+        XCTAssertEqual(Prefs.ignoredPlayers, ["Google Chrome"])
+    }
+
+    func testJXAReaderParsesValidAndMalformedJSON() {
+        let valid = Data(#"{"app":"Spotify","t":"Dreams","a":"Fleetwood Mac","d":254,"e":12.5,"r":1,"ts":1700000000}"#.utf8)
+        let snapshot = JXAReader.parse(valid)
+        XCTAssertEqual(snapshot?.app, "Spotify")
+        XCTAssertEqual(snapshot?.title, "Dreams")
+        XCTAssertEqual(snapshot?.artist, "Fleetwood Mac")
+        XCTAssertEqual(snapshot?.duration ?? -1, 254, accuracy: 0.001)
+        XCTAssertEqual(snapshot?.elapsed ?? -1, 12.5, accuracy: 0.001)
+        XCTAssertEqual(snapshot?.rate ?? -1, 1, accuracy: 0.001)
+
+        let minimal = Data(#"{"app":null,"t":null}"#.utf8)
+        let empty = JXAReader.parse(minimal)
+        XCTAssertNotNil(empty)
+        XCTAssertNil(empty?.identity)
+        XCTAssertEqual(empty?.duration, -1)
+
+        XCTAssertNil(JXAReader.parse(Data("not json".utf8)))
+        XCTAssertNil(JXAReader.parse(Data()))
+    }
+
+    func testLogSinkRotatesAndClears() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("midtrack-log-test-\(UUID().uuidString)")
+        let logURL = tempDir.appendingPathComponent("app.log")
+        let sink = LogSink(url: logURL, maxBytes: 120)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        for i in 0..<8 {
+            sink.write("Entry number \(i) with enough payload text to trigger rotation")
+        }
+        sink.flush()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: logURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sink.backupURL.path))
+
+        sink.clear()
+        sink.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: logURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sink.backupURL.path))
     }
 
     func testTheIgnoreListMatchesExactNamesOnly() {
@@ -329,7 +392,11 @@ final class WatcherTests: XCTestCase {
 
     func testLongSilenceResetsTheBaseline() {
         watcher.tick(snap("A", 200, 0))
-        for _ in 0..<watcher.noMediaResetTicks { watcher.tick(nil) }
+        watcher.tick(nil)
+        assertLogged("keeping baseline")
+
+        currentDate = currentDate.addingTimeInterval(watcher.noMediaResetInterval + 0.5)
+        watcher.tick(nil)
         assertLogged("baseline reset")
 
         seeks = []
@@ -579,5 +646,88 @@ final class WatcherTests: XCTestCase {
         watcher.tick(snap("B", 200, 0))
         XCTAssertEqual(Prefs.lastJumpTitle, "B")
         XCTAssertEqual(Prefs.lastJumpAt, 40, accuracy: 0.0001)
+    }
+
+    func testJumpEligibilityReflectsAllRefusalStates() {
+        XCTAssertEqual(watcher.jumpEligibility(for: nil), .noMedia)
+
+        let normal = snap("Song", 200, 10, app: "Spotify")
+        XCTAssertEqual(watcher.jumpEligibility(for: normal), .ready)
+
+        Prefs.enabled = false
+        XCTAssertEqual(watcher.jumpEligibility(for: normal), .paused)
+        Prefs.enabled = true
+
+        Prefs.ignoredPlayers = ["Spotify"]
+        XCTAssertEqual(watcher.jumpEligibility(for: normal), .ignoredPlayer("Spotify"))
+        Prefs.ignoredPlayers = []
+
+        let live = snap("Radio", -1, 10, app: "Spotify")
+        XCTAssertEqual(watcher.jumpEligibility(for: live), .unknownDuration)
+    }
+
+    func testStructuredEventsAndActivityEntries() {
+        var events: [WatcherEvent] = []
+        watcher.onEvent = { events.append($0) }
+
+        watcher.tick(snap("First", 200, 5, app: "Spotify"))
+        watcher.tick(snap("Second", 200, 0, app: "Spotify"))
+
+        XCTAssertEqual(events.count, 2)
+        if case .baseline(let title, _, _) = events[0] {
+            XCTAssertEqual(title, "First")
+        } else {
+            XCTFail("Expected baseline event")
+        }
+        if case .jumped(let title, _, _, let target, _, _, let manual) = events[1] {
+            XCTAssertEqual(title, "Second")
+            XCTAssertEqual(target, 40, accuracy: 0.001)
+            XCTAssertFalse(manual)
+        } else {
+            XCTFail("Expected jumped event")
+        }
+
+        let entry = ActivityEntry.from(events[1])
+        XCTAssertEqual(entry?.kind, .jumped)
+        XCTAssertEqual(entry?.detail, "Jumped to 0:40")
+    }
+
+    func testManualScrubClampsToTrackBounds() {
+        let track = snap("Song", 120, 10)
+        XCTAssertTrue(watcher.seekManual(to: 55, snapshot: track))
+        XCTAssertTrue(watcher.seekManual(to: 500, snapshot: track))
+        XCTAssertEqual(seeks, [55, 119])
+        XCTAssertFalse(watcher.seekManual(to: 10, snapshot: snap("Live", -1, 0)))
+    }
+
+    func testTimeModeSeeksImmediatelyWithoutWaitingForDurationWhenGuardrailsAreOff() {
+        Prefs.mode = .absolute
+        Prefs.absoluteSeconds = 90
+        Prefs.guardrailsEnabled = false
+
+        watcher.tick(snap("A", 200, 10))
+        // Title arrives before duration (duration = 0): jumps immediately to 1:30.
+        watcher.tick(snap("B", 0, 0, artist: ""))
+        XCTAssertEqual(seeks, [90])
+
+        // 550ms later, artist and duration arrive for the same track: must NOT jump twice.
+        currentDate = currentDate.addingTimeInterval(0.55)
+        watcher.tick(snap("B", 296, 90.5, artist: "Artist"))
+        XCTAssertEqual(seeks, [90])
+    }
+
+    func testTimeModeStillWaitsForDurationWhenGuardrailsAreActive() {
+        Prefs.mode = .absolute
+        Prefs.absoluteSeconds = 90
+        Prefs.guardrailsEnabled = true
+        Prefs.minDurationSeconds = 90
+
+        watcher.tick(snap("A", 200, 10))
+        watcher.tick(snap("B", 0, 0))
+        XCTAssertTrue(seeks.isEmpty)
+        assertLogged("waiting for duration")
+
+        watcher.tick(snap("B", 200, 0.5))
+        XCTAssertEqual(seeks, [90])
     }
 }

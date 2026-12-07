@@ -1,8 +1,9 @@
 import Foundation
+import os
 
-/// Persisted settings for Midtrack's rule, ignore list, and last jump.
+/// Persisted settings for Midtrack's rule, ignore list, launch behavior, and last jump.
 public enum Prefs {
-    public enum Mode: String, CaseIterable, Identifiable {
+    public enum Mode: String, CaseIterable, Identifiable, Sendable {
         case absolute
         case relative
         case random
@@ -20,35 +21,45 @@ public enum Prefs {
 
     public static let suiteName = "com.xaepudin.midtrack"
 
-    /// Swappable so the test suite writes to a throwaway domain instead of the
-    /// real preferences of whoever runs the tests.
-    static var store: UserDefaults = {
+    private struct StoreBox: @unchecked Sendable {
+        var defaults: UserDefaults
+    }
+
+    private static let storeLock = OSAllocatedUnfairLock<StoreBox>(initialState: StoreBox(defaults: {
         // The app's own bundle identifier is already the standard domain; asking
         // UserDefaults for it as a suite is rejected by Foundation.
         if Bundle.main.bundleIdentifier == suiteName { return .standard }
         return UserDefaults(suiteName: suiteName) ?? .standard
-    }()
+    }()))
+
+    /// Swappable so the test suite writes to a throwaway domain instead of the
+    /// real preferences of whoever runs the tests.
+    static var store: UserDefaults {
+        get { storeLock.withLock { $0 }.defaults }
+        set {
+            let box = StoreBox(defaults: newValue)
+            storeLock.withLock { $0 = box }
+        }
+    }
 
     /// Copies the preferences of the previous bundle identifier
-    /// (`com.asep.midtrack`) into this one on first launch. The identifier is
-    /// the only thing that changed, so the rule, ignore list, onboarding state,
-    /// and window frame should survive the move.
+    /// (`com.asep.midtrack`) into this one on first launch.
     public static func migratePreviousBundleIdentifierIfNeeded() {
+        let defaults = store
         let marker = "migratedFromPreviousBundleIdentifier"
-        guard !store.bool(forKey: marker) else { return }
-        store.set(true, forKey: marker)
-        guard store.object(forKey: Key.enabled) == nil else { return }
+        guard !defaults.bool(forKey: marker) else { return }
+        defaults.set(true, forKey: marker)
+        guard defaults.object(forKey: Key.enabled) == nil else { return }
 
         let previous = "com.asep.midtrack"
         guard let legacy = UserDefaults(suiteName: previous),
               let domain = legacy.persistentDomain(forName: previous) else { return }
-        for (key, value) in domain where store.object(forKey: key) == nil {
-            store.set(value, forKey: key)
+        for (key, value) in domain where defaults.object(forKey: key) == nil {
+            defaults.set(value, forKey: key)
         }
     }
 
-    /// Guardrail defaults, the same as the Android app. They only apply while
-    /// `guardrailsEnabled` is on.
+    /// Guardrail defaults. They only apply while `guardrailsEnabled` is on.
     public static let defaultMinDurationSeconds = 90
     public static let defaultMaxTargetPercent = 80
 
@@ -67,6 +78,8 @@ public enum Prefs {
         static let lastJumpAt = "lastJumpAt"
         static let ignoredPlayers = "ignoredPlayers"
         static let seenPlayers = "seenPlayers"
+        static let openWindowOnLaunch = "openWindowOnLaunch"
+        static let hasCompletedOnboarding = "HasCompletedOnboarding"
     }
 
     /// Master switch. When off the watcher still tracks track changes so that
@@ -111,10 +124,7 @@ public enum Prefs {
         set { store.set(newValue, forKey: Key.seekOnAutoNext) }
     }
 
-    /// Whether Min length and Max jump are applied at all. Off by default: a
-    /// fresh install jumps every track of known length, and the guardrails are
-    /// opt-in. The values below are kept while the switch is off, so turning it
-    /// back on restores the previous limits.
+    /// Whether Min length and Max jump are applied at all. Off by default.
     public static var guardrailsEnabled: Bool {
         get { store.object(forKey: Key.guardrailsEnabled) as? Bool ?? false }
         set { store.set(newValue, forKey: Key.guardrailsEnabled) }
@@ -142,19 +152,28 @@ public enum Prefs {
         set { store.set(newValue, forKey: Key.lastJumpAt) }
     }
 
+    /// Whether Midtrack opens its main window on launch after onboarding is done.
+    /// Defaults to `false` so it stays quietly in the menu bar.
+    public static var openWindowOnLaunch: Bool {
+        get { store.object(forKey: Key.openWindowOnLaunch) as? Bool ?? false }
+        set { store.set(newValue, forKey: Key.openWindowOnLaunch) }
+    }
+
+    public static var hasCompletedOnboarding: Bool {
+        get { store.bool(forKey: Key.hasCompletedOnboarding) }
+        set { store.set(newValue, forKey: Key.hasCompletedOnboarding) }
+    }
+
     // MARK: - Which players to leave alone
 
     /// Players whose sessions are never touched: nothing they publish is jumped,
-    /// and — just as important — a session from one of them cannot become the
-    /// baseline, so it cannot make the song that is playing look like a new track
-    /// when the session comes back.
+    /// and a session from one of them cannot become the baseline.
     public static var ignoredPlayers: Set<String> {
         get { Set(store.stringArray(forKey: Key.ignoredPlayers) ?? []) }
         set { store.set(Array(newValue).sorted(), forKey: Key.ignoredPlayers) }
     }
 
-    /// Every player seen holding the now-playing session, most recent first, so
-    /// the ignore list can be built from names that actually occur.
+    /// Every player seen holding the now-playing session, most recent first.
     public static var seenPlayers: [String] {
         get { store.stringArray(forKey: Key.seenPlayers) ?? [] }
         set { store.set(Array(newValue.prefix(24)), forKey: Key.seenPlayers) }
@@ -168,17 +187,38 @@ public enum Prefs {
         seenPlayers = players
     }
 
+    public static func removeSeenPlayer(_ player: String) {
+        var players = seenPlayers
+        players.removeAll { $0 == player }
+        seenPlayers = players
+        var ignored = ignoredPlayers
+        if ignored.remove(player) != nil {
+            ignoredPlayers = ignored
+        }
+    }
+
     /// Whether this session owner is on the deny-list.
     ///
     /// A session that reports no player name cannot be matched, so it is never
-    /// ignored: an unknown name must not be able to turn the app into a silent
-    /// no-op.
+    /// ignored: an unknown name must not turn the app into a silent no-op.
     public static func ignoresPlayer(_ player: String?) -> Bool {
         guard let player, !player.isEmpty else { return false }
         return ignoredPlayers.contains(player)
     }
 
     // MARK: - The rule
+
+    public static let defaultSettings = SeekSettings(
+        mode: .relative,
+        absoluteSeconds: 120,
+        relativePercent: 20,
+        randomMin: 15,
+        randomMax: 60,
+        seekOnAutoNext: true,
+        guardrailsEnabled: false,
+        minDurationSeconds: defaultMinDurationSeconds,
+        maxTargetPercent: defaultMaxTargetPercent
+    )
 
     public static var settings: SeekSettings {
         SeekSettings(mode: mode,
@@ -192,29 +232,32 @@ public enum Prefs {
                      maxTargetPercent: maxTargetPercent)
     }
 
-    /// Writes the rule back, field by field (each one clamped on the way).
-    public static func save(_ settings: SeekSettings) {
-        mode = settings.mode
-        absoluteSeconds = settings.absoluteSeconds
-        relativePercent = settings.relativePercent
-        randomMin = settings.randomMin
-        randomMax = settings.randomMax
-        seekOnAutoNext = settings.seekOnAutoNext
-        guardrailsEnabled = settings.guardrailsEnabled
-        minDurationSeconds = settings.minDurationSeconds
-        maxTargetPercent = settings.maxTargetPercent
+    /// Writes only changed fields back to UserDefaults (each clamped on the way).
+    public static func save(_ newSettings: SeekSettings) {
+        let existing = settings
+        if newSettings.mode != existing.mode { mode = newSettings.mode }
+        if newSettings.absoluteSeconds != existing.absoluteSeconds { absoluteSeconds = newSettings.absoluteSeconds }
+        if newSettings.relativePercent != existing.relativePercent { relativePercent = newSettings.relativePercent }
+        if newSettings.randomMin != existing.randomMin { randomMin = newSettings.randomMin }
+        if newSettings.randomMax != existing.randomMax { randomMax = newSettings.randomMax }
+        if newSettings.seekOnAutoNext != existing.seekOnAutoNext { seekOnAutoNext = newSettings.seekOnAutoNext }
+        if newSettings.guardrailsEnabled != existing.guardrailsEnabled { guardrailsEnabled = newSettings.guardrailsEnabled }
+        if newSettings.minDurationSeconds != existing.minDurationSeconds { minDurationSeconds = newSettings.minDurationSeconds }
+        if newSettings.maxTargetPercent != existing.maxTargetPercent { maxTargetPercent = newSettings.maxTargetPercent }
+    }
+
+    public static func resetRuleToDefaults() {
+        save(defaultSettings)
     }
 
     // MARK: - Helpers
 
-    /// Keys of features this build no longer has (the per-player rules). Dropped
-    /// once on launch so an upgraded preferences file stays legible. The ignore
-    /// list and the seen-player list are current features and stay untouched.
     private static let retiredKeys = ["playerScope", "selectedPlayers", "playerRules"]
 
     public static func forgetRetiredKeys() {
-        for key in retiredKeys where store.object(forKey: key) != nil {
-            store.removeObject(forKey: key)
+        let defaults = store
+        for key in retiredKeys where defaults.object(forKey: key) != nil {
+            defaults.removeObject(forKey: key)
         }
     }
 

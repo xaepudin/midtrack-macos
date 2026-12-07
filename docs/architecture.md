@@ -1,201 +1,65 @@
-# Architecture and watcher rules
+# Architecture & Watcher Rules
 
-Midtrack is a menu bar agent with a conventional window. Its job is narrow: read
-the system Now Playing session, decide when a track change deserves a seek, and
-call the private seek function.
+Midtrack is a zero-dependency Swift 6 macOS app split into a headless logic library (`MidtrackKit`) and a native SwiftUI shell (`Midtrack`).
 
-```
-reader.js ──▶ osascript child ──▶ snapshots ──▶ Watcher ──▶ MRMediaRemoteSetElapsedTime
- (JXA)          (Apple-signed)       10 Hz        rules                (private API)
+```text
+MediaRemote (read) ──▶ osascript (reader.js) ──▶ JXAReader ──▶ Watcher ──▶ MRMediaRemoteSetElapsedTime
+  push + burst poll         Apple-signed         Sendable       rules             (private API)
 ```
 
-## Source map
+## Module Map
 
+```text
+Sources/MidtrackKit/           Headless engine (Swift 6 strict concurrency, Sendable)
+  AppLog.swift                 Async utility-queue logger with 1 MB rotation
+  JXAReader.swift              Lock-safe osascript child lifecycle, Codable Snapshot, crash backoff
+  MediaRemote.swift            Dynamic lookup for MRMediaRemoteSetElapsedTime
+  Preferences.swift            Thread-safe UserDefaults persistence (rules, ignore list, launch prefs)
+  SeekLogic.swift              SeekSettings, SeekPresets, target math, formatting
+  Watcher.swift                Track-change state machine, dedup, position ownership, seek dispatch
+  WatcherEvent.swift           Structured WatcherEvent, SkipReason, JumpEligibility, ActivityEntry
+
+Sources/Midtrack/              Native macOS SwiftUI (@Observable, @MainActor)
+  App/                         MidtrackApp, AppDelegate, AppModel, NowPlayingState,
+                               AppIconCache, LoginItemController (SMAppService)
+  Views/Components/            TrackTimelineView, PercentRangeSlider, JumpRuleEditor,
+                               PlayerRowView, StatusPillView, SurfaceStyles
+  Views/MenuBar/               MenuBarIcon, compact 352pt PanelView
+  Views/MainWindow/            NavigationSplitView MainWindowView, OverviewView,
+                               PlayersView, ActivityView
+  Views/Settings/              Native Settings scene (General + Diagnostics tabs)
+  Views/Onboarding/            First-run OnboardingView sheet
+  Views/About/                 Compact AboutView window
+  Support/                     Diagnostics (--check and off-screen PNG renders)
+
+reader.js                      Persistent JXA reader bundled into Contents/Resources/
+Tests/MidtrackKitTests/        Unit test suite covering SeekLogic, Prefs, JXAReader, AppLog, Watcher
 ```
-Sources/MidtrackKit/        No UI. Preferences, seek maths, guardrails, reader, watcher.
-  AppLog.swift              Append-only log at ~/Library/Logs/Midtrack/app.log
-  JXAReader.swift           Spawns osascript, parses one JSON line per snapshot
-  MediaRemote.swift         dlopen("MRMediaRemoteSetElapsedTime")
-  Preferences.swift         UserDefaults-backed rule, ignore list, last jump
-  SeekLogic.swift           SeekSettings, targets, skip reasons, formatting
-  Watcher.swift             Baseline, track changes, dedup, position guard, seek
 
-Sources/Midtrack/           UI and lifecycle.
-  MidtrackApp.swift         MenuBarExtra, main Window, AppDelegate, Dock policy
-  AppModel.swift            Reader lifecycle, published low-rate state, actions
-  Stores.swift              NowPlayingStore (10 Hz), StatusStore (rare)
-  ControlViews.swift        Shared panel/window controls, TrackMeter, range slider
-  PanelView.swift           Compact menu bar panel
-  MainWindowView.swift      Sidebar tabs: Control, Players, Diagnostics, Settings, About
-  OnboardingView.swift      First-run sheet
-  SettingsView.swift        Dock lifecycle + Settings form
-  Diagnostics.swift         --check and off-screen render modes
-  MenuBarIcon.swift         Monochrome template mark for the menu bar
+## Reading & Seeking via MediaRemote
 
-Tests/MidtrackKitTests/     48 tests covering seek maths, guardrails, preferences,
-                            the ignore list, and every watcher decision.
-reader.js                   JXA reader copied into the app bundle by build.sh.
-Resources/                  Info.plist and AppIcon.icns.
-scripts/                    Icon generation, release packaging.
-```
+Recent macOS versions restrict the **read** side of `MediaRemote.framework` to Apple-signed binaries. Midtrack runs `reader.js` under `/usr/bin/osascript` (Apple-signed), which writes one JSON snapshot per line to stdout:
 
-## Reading Now Playing
+1. **Push notifications:** `reader.js` binds and calls `MRMediaRemoteRegisterForNowPlayingNotifications` on the main dispatch queue, observing info, application, playback-queue, and play-state notifications.
+2. **Run-loop wakeups & transition burst polling:** Instead of blocking in JXA `delay()`, `reader.js` pumps `NSRunLoop.runModeBeforeDate` so push notifications wake it in milliseconds. Polling runs at **40 ms** around track transitions (last 3 s of a track, first 3 s of a new track, waiting for duration, brief Chrome session gaps, or 2.5 s after a notification), relaxing to **120 ms** mid-song and **400 ms** (with a 1 s heartbeat) when idle.
+3. **Resilient process management:** `JXAReader` decodes snapshots with `JSONDecoder`, redirects child `stderr` to `FileHandle.nullDevice`, protects lifecycle state with `OSAllocatedUnfairLock`, stops cleanly on `stop()`/`deinit`, and uses capped exponential backoff (`1s → 10s`) if `osascript` exits unexpectedly.
+4. **Seeking:** `MediaRemote.seek(to:)` resolves `MRMediaRemoteSetElapsedTime` via `dlopen`/`dlsym` and writes the target offset directly from the app process.
 
-On recent macOS the MediaRemote **read** side is gated to Apple-signed
-processes. A normal app gets nil, but `osascript` is Apple-signed, so Midtrack
-runs a persistent `osascript` child with `reader.js`:
+## Watcher Decision Rules
 
-- The child prints a JSON snapshot on every
-  `kMRMediaRemoteNowPlayingInfoDidChangeNotification` plus a 0.1 s fallback poll.
-- A snapshot carries app name, title, artist, duration, elapsed time, playback
-  rate, and the player's timestamp.
-- `JXAReader` parses lines on a background thread and hops them to the main
-  queue. The child is respawned if it exits.
+`Watcher` is timer-free and UI-free with injectable closures (`seek`, `settings`, `isEnabled`, `ignoresPlayer`, `now`, `recordJump`), emitting structured `WatcherEvent` values for UI summaries, the Activity feed, and `AppLog`.
 
-Track identity is `title|artist`. A session with no title has no identity and is
-treated as no media.
+- **Baseline:** The first track seen after launch (or after ≥4.5 s of wall-clock silence) is recorded as the baseline and never jumped. Pausing Midtrack keeps tracking changes so resuming never yanks the active song.
+- **Metadata repost absorption:** Players often publish a title before artist or corrected duration. A repost with the same title within 3 s of the baseline is absorbed rather than treated as a new track; similarly, an empty-artist track that was just jumped absorbs its full-artist repost inside the dedup window.
+- **Player deny-list:** Ignored players are skipped completely and never disturb the baseline, preventing browser videos from making an underlying music session look like a brand-new track when focus returns.
+- **Instant Time mode:** In fixed **Time** mode with no duration-dependent guardrails active, `Watcher` seeks immediately on track change without waiting for duration metadata (~550 ms faster on streaming players like YouTube Music). In Percent/Random modes — or when Min length / Max jump guardrails are enabled — `Watcher` waits until `duration > 1` arrives.
+- **Natural end & position ownership:** A previous track within 3 s of its duration is flagged `autoNext` (gated by `seekOnAutoNext`). For manual skips, if the reported position genuinely belongs to the new track and is already >5 s past the target, Midtrack leaves it alone instead of pulling playback backward.
+- **Dedup:** The same track identity (`title|artist`) is not automatically jumped twice within 30 s.
+- **Jump Now & Scrubbing:** `jumpEligibility(for:)` computes readiness upfront for toolbar/popover controls. `jumpNow(_:)` bypasses dedup and min-length limits while respecting pause state, ignored players, unknown length (when duration is required), and max-jump ceiling. `seekManual(to:snapshot:)` supports interactive timeline scrubbing.
 
-## Seeking
+## UI State, Concurrency & Energy
 
-`MediaRemote.seek(to:)` resolves `MRMediaRemoteSetElapsedTime` with `dlopen` and
-calls it with the target offset. This is the same private function the system's
-own Now Playing widget uses. Only the write side is called from the app process.
-
-## The watcher
-
-`Watcher.tick(snapshot)` is deliberately free of timers and UI. Its dependencies
-are injectable (`seek`, `settings`, `isEnabled`, `ignoresPlayer`, `now`,
-`recordJump`), which is why the decision rules are testable without touching
-playback.
-
-### Baseline
-
-The first track after launch (or after the media session has been gone long
-enough) is remembered as the baseline and is **never** jumped. This also applies
-when seeking is paused: pausing does not reset the baseline, so re-enabling
-mid-song does not yank the current track.
-
-### Track change
-
-When the identity changes, the watcher:
-
-1. Ignores sessions from a player on the deny-list entirely. Such a session
-   never becomes the baseline.
-2. If the length is not known yet, stores the track as pending and judges it
-   when the length arrives.
-3. Computes `autoNext`: the previous track ended naturally if its elapsed time
-   was within 3 seconds of its duration.
-4. If **Also seek on natural end** is off and this was a natural end, leaves it
-   alone.
-5. Applies guardrails and the target rule.
-
-A metadata re-post with the same title within 3 seconds of the baseline is the
-same track, not a new one. Players often publish a title before the artist or a
-corrected duration.
-
-A transient gap in the media session (Chrome often drops it between tracks) is
-tolerated for roughly 4.5 seconds before the baseline is reset.
-
-### Position ownership
-
-A track change may report an elapsed position that was already past the target.
-The watcher does not blindly treat that as "the user skipped to the end":
-
-- A position that has not moved since before the change belongs to the previous
-  track and cannot veto the jump.
-- A trusted position clearly past the target (by more than 5 seconds) is left
-  alone, so a manual skip is not yanked backwards.
-- The same track is not jumped twice within 30 seconds. This is the only dedup;
-  replaying a track later still gets its jump.
-
-The 30-second window handles a track change reported twice a moment apart. A
-session handed back and forth between players is handled by the ignore list and
-the position guard instead.
-
-### Guardrails
-
-Two limits are **opt-in**, controlled by `SeekSettings.guardrailsEnabled`
-(`Prefs.guardrailsEnabled`), which defaults to false:
-
-- `minDurationSeconds` — skip tracks shorter than the limit.
-- `maxTargetPercent` — cap how far into a track a jump may land.
-
-While the toggle is off, both fields are ignored but kept, so re-enabling
-restores them. A track with no known length is never seeked regardless of the
-toggle, because there is no safe target.
-
-`guardrailSummary` renders ` · >1:30, ≤80%`, ` · guardrails off`, or nothing
-(toggle on, both values 0).
-
-### Jump now
-
-The panel's **Jump now** bypasses the dedup and the min-length limit (an explicit
-"do it anyway"), but still refuses:
-
-- when seeking is paused,
-- when the player is on the ignore list,
-- when the track has no known length.
-
-The max-jump ceiling is still applied when guardrails are on.
-
-### Player deny-list
-
-`Prefs.ignoredPlayers` is a deny-list. A ticked player:
-
-- never has its tracks jumped,
-- never becomes the baseline,
-- has **Jump now** refused.
-
-An empty player name cannot be matched, so it is never ignored. This prevents an
-unknown session from silently turning Midtrack into a no-op.
-
-## UI state and energy
-
-`AppModel` publishes only low-rate values: settings, active player, status
-narration, last jump, and hints. The 10 Hz now-playing values live in
-`NowPlayingStore`, and the menu bar label observes only `StatusStore`.
-
-The same pattern is why the `MenuBarExtra` scene does not re-render ten times a
-second. The panel and main window call `uiAppeared()` / `uiDisappeared()`; the
-fast values are only mirrored while a surface is visible. The 1 Hz health timer
-only changes `hintMessage` when the message actually changes.
-
-The menu bar panel contains:
-
-- status header and pause switch,
-- now playing and **Jump now**,
-- jump target and the two-handle random window,
-- the always-visible player deny-list,
-- status messages and the rule/reader footer,
-- **Open Midtrack** / **Quit Midtrack**.
-
-Guardrails and Settings are main-window only. The panel deliberately does not
-collapse sections: the list is always visible and the panel stays a predictable
-height.
-
-## Lifecycle
-
-- `LSUIElement` makes the app a menu bar agent by default.
-- Opening the main window switches the activation policy to `.regular` so it
-  appears in the Dock and ⌘-Tab.
-- Closing the window switches back to `.accessory` and keeps the reader running.
-- Reopening from the Dock, Spotlight, or Finder posts a notification that opens
-  the window.
-- Quit stops the reader and terminates. The app menu's Quit is routed through the
-  same path as the panel.
-
-## Tests
-
-`Tests/MidtrackKitTests/MidtrackKitTests.swift` covers:
-
-- target maths for Time, Percent, and Random,
-- the unknown-length rule,
-- min length and max jump with guardrails on and off,
-- preference clamping and defaults,
-- the 30-second dedup and auto-next gating,
-- transient media gaps and baseline absorption,
-- a video stealing the session and handing it back,
-- an ignored player never disturbing the baseline,
-- **Jump now** refusal and bypass rules.
-
-Run with `swift test --disable-sandbox` (see [building](building.md)).
+- Both `AppModel` and `NowPlayingState` are `@Observable @MainActor`. Because `@Observable` tracks property-level dependencies, `MenuBarLabel` (reading only `model.enabled`) is never invalidated by live playback ticks.
+- `NowPlayingState` is updated only while at least one UI surface (`PanelView` or `MainWindowView`) is visible and receives `model.settings` directly with zero `UserDefaults` reads per tick.
+- `AppLog` writes on a private serial utility `DispatchQueue` and rotates `app.log` → `app.log.1` at 1 MB.
+- `DockVisibility` tracks the main window by its SwiftUI scene identifier (`"main"`), switching between `.regular` (Dock + ⌘-Tab while open) and `.accessory` (menu bar agent when closed).

@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.0.0 — 2026-12-07
+
+Major UI/UX revamp, new features, lower jump latency, and Swift 6 architecture overhaul.
+
+### Added
+- **Native macOS `NavigationSplitView` main window** with **Overview**, **Players**, and **Activity** sections plus a unified toolbar (`Running`/`Paused` toggle and `Jump Now`).
+- **Standard macOS Settings window (`⌘,`)** with **General** (native **Launch at Login** via `SMAppService`, **Open main window on launch**, natural-end playback toggle, and reset to defaults) and **Diagnostics** (live system health, copyable support report with confirmation feedback, log actions).
+- **Dedicated About window** and full native macOS menu bar commands (**Controls** menu with `⌘P`, `⌘J`, `⌘1`/`⌘2`/`⌘3`, `⇧⌘G`, plus **Help** links).
+- **Interactive scrubbable track timeline** with cohesive amber jump markers/windows and hover seek previews.
+- **One-click Jump Target presets** for Time, Percent, and Random modes.
+- **Live Activity history feed** with `All / Jumped / Skipped` filters and plain-English decision summaries.
+- **Real macOS app icons** in Players and Now Playing, **1-click Active/Ignore player chip** in Now Playing, **Add App…** picker to pre-ignore apps, and **Clear Inactive History**.
+
+### Changed
+- **Compact `352pt` menu bar popover** focused on Now Playing, quick player ignore, Jump Target + presets, and footer links (removing cluttered `(i)` popovers, raw debug strings, and the full player list from the popover).
+- **Intuitive player toggles:** switches now read **ON = Active / OFF = Ignored** while preserving existing `ignoredPlayers` preferences.
+- **Lower jump latency:** `reader.js` now registers real MediaRemote push notifications via `MRMediaRemoteRegisterForNowPlayingNotifications`, pumps `NSRunLoop` instead of blocking in `delay()`, and uses 40 ms transition burst polling. Fixed **Time** mode jumps immediately when guardrails are off without waiting for duration metadata.
+- **Swift 6 strict concurrency & `@Observable`:** upgraded `Package.swift` to Swift 6 mode, migrated UI state to `@Observable @MainActor`, hardened `JXAReader` with lock-safe lifecycle and crash backoff, switched `Watcher` silence reset to wall-clock time, moved `AppLog` to async background I/O with 1 MB rotation, and modularized the UI into feature folders.
+- Consolidated documentation into `README.md`, `docs/architecture.md`, and `docs/development.md`.
+
 ## 1.0.1 — 2026-11-01
 
 ### Fixed
