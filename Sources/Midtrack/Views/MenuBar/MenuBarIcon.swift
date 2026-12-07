@@ -2,6 +2,7 @@ import AppKit
 
 /// Monochrome template mark for the menu bar: a waveform bisected by a taller
 /// midpoint needle, echoing the app icon.
+@MainActor
 enum MenuBarIcon {
     static let image: NSImage = {
         let size = NSSize(width: 18, height: 18)
