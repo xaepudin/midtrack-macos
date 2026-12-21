@@ -15,6 +15,10 @@ enum Diagnostics {
             MainActor.assumeIsolated { renderWindow(to: URL(fileURLWithPath: path)) }
             exit(0)
         }
+        if let path = value(for: "--render-loop-editor") {
+            MainActor.assumeIsolated { renderLoopEditor(to: URL(fileURLWithPath: path)) }
+            exit(0)
+        }
         if let path = value(for: "--render-settings") {
             MainActor.assumeIsolated { renderSettings(to: URL(fileURLWithPath: path)) }
             exit(0)
@@ -39,13 +43,12 @@ enum Diagnostics {
     private static func renderPanel(to url: URL) {
         let model = stagedModel()
         let content = PanelView(model: model, nowPlaying: model.nowPlaying)
-            .background(Color(nsColor: .windowBackgroundColor))
         let forcedHeight = value(for: "--height").flatMap(Double.init)
         let root = forcedHeight.map { height in
-            AnyView(content.frame(width: 352, height: height, alignment: .top))
+            AnyView(content.frame(width: 368, height: height, alignment: .top))
         } ?? AnyView(content)
         render(root: root,
-               size: CGSize(width: 352, height: forcedHeight ?? 520),
+               size: CGSize(width: 368, height: forcedHeight ?? 540),
                fitsHeight: forcedHeight == nil,
                styleMask: [.borderless],
                to: url)
@@ -54,7 +57,7 @@ enum Diagnostics {
     @MainActor
     private static func renderWindow(to url: URL) {
         let model = stagedModel()
-        let section = value(for: "--tab").flatMap(MainSection.init(cliName:)) ?? .overview
+        let section = value(for: "--tab").flatMap(MainSection.init(cliName:)) ?? .jump
         let content = MainWindowView(
             model: model,
             nowPlaying: model.nowPlaying,
@@ -62,9 +65,24 @@ enum Diagnostics {
             initialSection: section
         )
         render(root: AnyView(content),
-               size: CGSize(width: 780, height: 660),
+               size: CGSize(width: 820, height: 700),
                fitsHeight: false,
                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+               to: url)
+    }
+
+    @MainActor
+    private static func renderLoopEditor(to url: URL) {
+        let model = stagedModel()
+        let content = LoopRuleEditorSheet(
+            model: model,
+            nowPlaying: model.nowPlaying,
+            context: .edit(ruleId: "preview-loop-1")
+        )
+        render(root: AnyView(content),
+               size: CGSize(width: 500, height: 670),
+               fitsHeight: false,
+               styleMask: [.borderless],
                to: url)
     }
 
@@ -73,7 +91,7 @@ enum Diagnostics {
         let model = stagedModel()
         let content = SettingsView(model: model)
         render(root: AnyView(content),
-               size: CGSize(width: 500, height: 500),
+               size: CGSize(width: 500, height: 660),
                fitsHeight: false,
                styleMask: [.titled, .closable],
                to: url)
@@ -83,7 +101,7 @@ enum Diagnostics {
     private static func renderOnboarding(to url: URL) {
         let model = stagedModel()
         let content = OnboardingView(model: model)
-            .background(Color(nsColor: .windowBackgroundColor))
+            .background(MidtrackTheme.canvas)
         render(root: AnyView(content),
                size: CGSize(width: 490, height: 540),
                fitsHeight: true,
@@ -133,6 +151,18 @@ enum Diagnostics {
                                fitsHeight: Bool,
                                styleMask: NSWindow.StyleMask,
                                to url: URL) {
+        let app = NSApplication.shared
+        let appearance: NSAppearance? = {
+            switch value(for: "--appearance") {
+            case "dark": return NSAppearance(named: .darkAqua)
+            case "light": return NSAppearance(named: .aqua)
+            default: return nil
+            }
+        }()
+        if let appearance {
+            app.appearance = appearance
+        }
+
         let host = NSHostingView(rootView: root)
         host.frame = NSRect(origin: .zero, size: size)
         let window = NSWindow(contentRect: host.frame,
@@ -142,10 +172,8 @@ enum Diagnostics {
         window.contentView = host
         window.backgroundColor = .windowBackgroundColor
         window.toolbarStyle = .unified
-        switch value(for: "--appearance") {
-        case "dark": window.appearance = NSAppearance(named: .darkAqua)
-        case "light": window.appearance = NSAppearance(named: .aqua)
-        default: break
+        if let appearance {
+            window.appearance = appearance
         }
         window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
         window.makeKeyAndOrderFront(nil)
@@ -163,8 +191,6 @@ enum Diagnostics {
             }
         }
 
-        // Capture the window's content frame (or full frame view when titled so the
-        // unified toolbar and traffic lights are visible in window screenshots).
         let targetView: NSView = styleMask.contains(.titled)
             ? (window.contentView?.superview ?? host)
             : host
@@ -196,14 +222,16 @@ enum Diagnostics {
     static func report() -> (text: String, passed: Bool) {
         let script = JXAReader.defaultScriptURL()
         let scriptExists = FileManager.default.fileExists(atPath: script.path)
+        let enabledLoops = Prefs.loopRules.filter(\.enabled).count
         var lines = [
             "Midtrack self-check",
             "  bundle          : \(Bundle.main.bundleIdentifier ?? "-") (\(Bundle.main.bundlePath))",
             "  reader script   : \(script.path)\(scriptExists ? " (found)" : " (MISSING)")",
             "  MediaRemote seek: \(MediaRemote.isAvailable ? "available" : "UNAVAILABLE")",
-            "  settings        : \(Prefs.enabled ? "on" : "off") · \(SeekLogic.describe(.current))\(Prefs.settings.guardrailSummary)"
+            "  settings        : \(Prefs.isServiceActive ? "active" : "paused") · \(SeekLogic.describe(.current))\(Prefs.settings.guardrailSummary)"
                 + " · auto-next \(Prefs.seekOnAutoNext ? "on" : "off")",
-            "  ignoring        : \(Prefs.ignoredPlayers.isEmpty ? "nobody" : Prefs.ignoredPlayers.sorted().joined(separator: ", "))",
+            "  app scope       : \(Prefs.scopeMode.rawValue) (selected: \(Prefs.selectedPlayers.count), excluded: \(Prefs.excludedPlayers.count), custom rules: \(Prefs.playerRules.count))",
+            "  A-B loops       : \(Prefs.loopRules.count) total (\(enabledLoops) enabled, feature \(Prefs.loopsEnabled ? "on" : "off"))",
             "  seen players    : \(Prefs.seenPlayers.isEmpty ? "none yet" : Prefs.seenPlayers.joined(separator: ", "))",
             "  log             : \(AppLog.url.path)",
         ]

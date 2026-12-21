@@ -2,7 +2,8 @@ import AppKit
 import MidtrackKit
 import SwiftUI
 
-/// Primary macOS window using native `NavigationSplitView` and a unified toolbar.
+/// Primary macOS window using native `NavigationSplitView`, unified toolbar,
+/// Midtrack Studio palette, and a persistent bottom Now Playing dock.
 struct MainWindowView: View {
     @Bindable var model: AppModel
     var nowPlaying: NowPlayingState
@@ -37,37 +38,50 @@ struct MainWindowView: View {
         } detail: {
             detailContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(nsColor: .windowBackgroundColor))
+                .background(MidtrackTheme.canvas)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    NowPlayingDockView(model: model, nowPlaying: nowPlaying)
+                }
                 .navigationTitle(activeSection.title)
         }
         .navigationSplitViewStyle(.balanced)
-        .frame(minWidth: 680, minHeight: 520)
+        .frame(minWidth: 700, minHeight: 560)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    model.toggleEnabled()
+                    model.toggleGlobalActive()
                 } label: {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(model.enabled ? Color.green : Color.secondary.opacity(0.6))
-                            .frame(width: 7, height: 7)
-                        Text(model.enabled ? "Running" : "Paused")
-                            .font(.callout.weight(.medium))
-                    }
-                    .padding(.horizontal, 4)
+                    StatusPillView(
+                        text: model.isServiceActive ? "Active" : "Paused",
+                        tint: model.isServiceActive ? MidtrackTheme.statusOn : MidtrackTheme.statusOff,
+                        background: model.isServiceActive ? MidtrackTheme.statusOnContainer : MidtrackTheme.surfaceHigh,
+                        showDot: true
+                    )
                 }
-                .help(model.enabled
-                      ? "Midtrack is watching for track changes. Click to pause (⌘P)."
+                .buttonStyle(.plain)
+                .help(model.isServiceActive
+                      ? "Midtrack is active. Click to pause globally (⌘P)."
                       : "Midtrack is paused. Click to resume (⌘P).")
-                .accessibilityLabel(model.enabled ? "Pause Midtrack" : "Resume Midtrack")
+                .accessibilityLabel(model.isServiceActive ? "Pause Midtrack" : "Resume Midtrack")
+
+                Button {
+                    model.openNewLoopEditor()
+                } label: {
+                    Label("Add Loop", systemImage: "plus.circle")
+                }
+                .help("Create a new A-B loop rule (⌘L)")
 
                 Button {
                     model.jumpNow()
                 } label: {
-                    Label("Jump Now", systemImage: "forward.end.fill")
-                        .labelStyle(.titleAndIcon)
+                    Label(
+                        nowPlaying.isLoopingNow ? "Jump to A" : "Jump Now",
+                        systemImage: "forward.end.fill"
+                    )
+                    .labelStyle(.titleAndIcon)
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(nowPlaying.isLoopingNow ? MidtrackTheme.amber : MidtrackTheme.primary)
                 .disabled(!nowPlaying.eligibility.isReady)
                 .help(nowPlaying.eligibility.helpText)
             }
@@ -99,6 +113,12 @@ struct MainWindowView: View {
         .sheet(isPresented: $model.showWelcomeSheet) {
             OnboardingView(model: model)
         }
+        .sheet(item: $model.editingLoopSheet) { context in
+            LoopRuleEditorSheet(model: model, nowPlaying: nowPlaying, context: context)
+        }
+        .sheet(item: $model.editingPlayerRuleSheet) { item in
+            PlayerRuleEditorSheet(model: model, player: item.player)
+        }
     }
 
     private var sidebar: some View {
@@ -106,24 +126,34 @@ struct MainWindowView: View {
             ForEach(MainSection.allCases) { section in
                 HStack(spacing: 8) {
                     Image(systemName: section.systemImage)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(activeSection == section ? Color.orange : Color.secondary)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(activeSection == section ? MidtrackTheme.primary : MidtrackTheme.onSurfaceVariant)
                         .frame(width: 18, alignment: .center)
                     Text(section.title)
                         .font(.body)
                 }
+                .badge(badgeCount(for: section))
                 .tag(section)
             }
         }
         .listStyle(.sidebar)
-        .navigationSplitViewColumnWidth(min: 170, ideal: 185, max: 220)
+        .navigationSplitViewColumnWidth(min: 175, ideal: 190, max: 225)
+    }
+
+    private func badgeCount(for section: MainSection) -> Int {
+        switch section {
+        case .loops: return model.enabledLoopCount
+        default: return 0
+        }
     }
 
     @ViewBuilder
     private var detailContent: some View {
         switch activeSection {
-        case .overview:
-            OverviewView(model: model, nowPlaying: nowPlaying)
+        case .jump:
+            JumpView(model: model)
+        case .loops:
+            LoopsView(model: model, nowPlaying: nowPlaying)
         case .players:
             PlayersView(model: model)
         case .activity:

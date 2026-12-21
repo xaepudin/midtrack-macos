@@ -1,15 +1,15 @@
 import Foundation
 
-/// Decides when a track change deserves a seek.
+/// Decides when a track change deserves an Auto-jump or an A-B loop seek.
 ///
-/// The rules baseline whatever is playing at launch, wait for a length before
-/// jumping, never seek the same track twice inside the dedup window, honour the
-/// guardrails and player deny-list, and only trust a position that clearly
-/// belongs to the new track.
+/// The rules baseline whatever is playing at launch, wait for a length when required,
+/// never seek the same track twice inside the dedup window, honour A-B loop precedence
+/// (which overrides Auto-jump and app scope), per-app jump rules, guardrails, and
+/// only trust a position that clearly belongs to the new track.
 public final class Watcher {
     public typealias Snapshot = JXAReader.Snapshot
 
-    /// Called after a successful jump (automatic or manual).
+    /// Called after a successful jump or initial loop seek (automatic or manual).
     public var onSeek: ((String, Double) -> Void)?
     /// Structured event emitted on every decision for UI, Activity history, and logs.
     public var onEvent: ((WatcherEvent) -> Void)?
@@ -20,8 +20,12 @@ public final class Watcher {
     /// private API, the clock, or user preferences.
     public var seek: (Double) -> Bool = { MediaRemote.seek(to: $0) }
     public var settings: () -> SeekSettings = { .current }
-    public var isEnabled: () -> Bool = { Prefs.enabled }
-    public var ignoresPlayer: (String?) -> Bool = { Prefs.ignoresPlayer($0) }
+    public var playerRule: (String?) -> PlayerRule? = { Prefs.playerRule(for: $0) }
+    public var isEnabled: () -> Bool = { Prefs.effectiveJumpEnabled }
+    public var isLoopsEnabled: () -> Bool = { Prefs.effectiveLoopsEnabled }
+    public var loopRules: () -> [LoopRule] = { Prefs.loopRules }
+    public var isAuditioningLoop: () -> Bool = { false }
+    public var ignoresPlayer: (String?) -> Bool = { !Prefs.isPlayerAllowed($0) }
     public var now: () -> Date = Date.init
     public var recordJump: (String, Double) -> Void = { title, target in
         Prefs.lastJumpTitle = title
@@ -40,6 +44,11 @@ public final class Watcher {
     /// the same track, not a new one.
     public var baselineAbsorbWindow: TimeInterval = 3
 
+    /// Currently active A-B loop rule matching the playing track, if any.
+    public private(set) var activeLoopRule: LoopRule?
+    /// Effective clamped `(start, end)` bounds for `activeLoopRule`.
+    public private(set) var activeLoopBounds: (start: Double, end: Double)?
+
     private var lastKey: String?
     private var lastElapsed = 0.0
     private var lastDuration = 0.0
@@ -52,6 +61,7 @@ public final class Watcher {
     private var lastSeekTitle: String?
     private var lastSeekHadEmptyArtist = false
     private var lastSeekAt = Date.distantPast
+    private var lastLoopSeekAt = Date.distantPast
     private var baselineTitle: String?
     private var baselineAt = Date.distantPast
 
@@ -78,14 +88,81 @@ public final class Watcher {
                 lastKey = nil
                 pendingKey = nil
                 baselineTitle = nil
+                clearActiveLoop()
             }
             return
         }
 
         noMediaSince = nil
+        let estimated = SeekLogic.estimateElapsed(
+            elapsed: snapshot.elapsed,
+            rate: snapshot.rate,
+            timestamp: snapshot.timestamp,
+            now: currentTime,
+            duration: snapshot.duration
+        )
 
-        // On the deny-list: ignore the session outright without touching the
-        // baseline so a browser video never makes the real song look new again.
+        // 1. A-B Loop precedence: matching enabled loop rules run even if the app is
+        // excluded from Auto-jump or Auto-jump is off.
+        if isLoopsEnabled(),
+           let matchedLoop = LoopRules.findMatchingRule(
+               loopRules(),
+               player: snapshot.app,
+               trackTitle: snapshot.title
+           ),
+           let bounds = LoopRules.effectiveBounds(for: matchedLoop, duration: snapshot.duration) {
+            ignoredPlayer = nil
+            pendingKey = nil
+
+            guard let previous = lastKey else {
+                // Baseline at launch: attach loop monitoring without yanking mid-track unless at/past B.
+                lastKey = key
+                lastElapsed = estimated
+                lastDuration = snapshot.duration
+                baselineTitle = snapshot.title
+                baselineAt = currentTime
+                activeLoopRule = matchedLoop
+                activeLoopBounds = bounds
+                emit(.baseline(title: snapshot.title ?? "", artist: snapshot.artist, app: snapshot.app))
+                checkLoopBoundary(snapshot: snapshot, bounds: bounds, estimatedElapsed: estimated, at: currentTime)
+                return
+            }
+
+            if key == previous {
+                lastElapsed = estimated
+                if snapshot.duration > 0 { lastDuration = snapshot.duration }
+                activeLoopRule = matchedLoop
+                activeLoopBounds = bounds
+                checkLoopBoundary(snapshot: snapshot, bounds: bounds, estimatedElapsed: estimated, at: currentTime)
+                return
+            }
+
+            // Absorb same-title metadata re-post right after launch baseline.
+            if snapshot.title == baselineTitle, currentTime.timeIntervalSince(baselineAt) < baselineAbsorbWindow {
+                lastKey = key
+                lastElapsed = estimated
+                lastDuration = snapshot.duration
+                activeLoopRule = matchedLoop
+                activeLoopBounds = bounds
+                emit(.absorbedRepost(title: snapshot.title ?? ""))
+                return
+            }
+
+            // New track matched an A-B loop rule -> seek immediately to A and override Auto-jump.
+            lastKey = key
+            lastElapsed = estimated
+            lastDuration = snapshot.duration
+            activeLoopRule = matchedLoop
+            activeLoopBounds = bounds
+            performLoopSeek(snapshot: snapshot, bounds: bounds, manual: false, recordEvent: true, at: currentTime)
+            return
+        }
+
+        // No matching loop rule for this track.
+        clearActiveLoop()
+
+        // 2. App scope / deny-list check: ignore disallowed sessions outright without
+        // disturbing the baseline so a browser video never makes a real song look new again.
         guard !ignoresPlayer(snapshot.app) else {
             if ignoredPlayer != snapshot.app {
                 ignoredPlayer = snapshot.app
@@ -95,7 +172,7 @@ public final class Watcher {
         }
         ignoredPlayer = nil
 
-        // A track that appeared before its length was known: judge it as soon as
+        // 3. A track that appeared before its length was known: judge it as soon as
         // the length shows up.
         if let pendingKey, pendingKey == key, SeekLogic.hasLength(snapshot.duration) {
             self.pendingKey = nil
@@ -106,7 +183,7 @@ public final class Watcher {
         guard let previous = lastKey else {
             // Baseline — never jump the track that was already playing at launch.
             lastKey = key
-            lastElapsed = snapshot.elapsed
+            lastElapsed = estimated
             lastDuration = snapshot.duration
             baselineTitle = snapshot.title
             baselineAt = currentTime
@@ -115,7 +192,7 @@ public final class Watcher {
         }
 
         if key == previous {
-            lastElapsed = snapshot.elapsed
+            lastElapsed = estimated
             if snapshot.duration > 0 { lastDuration = snapshot.duration }
             return
         }
@@ -124,7 +201,7 @@ public final class Watcher {
         // metadata (artist or corrected duration) arrives a moment later.
         if snapshot.title == baselineTitle, currentTime.timeIntervalSince(baselineAt) < baselineAbsorbWindow {
             lastKey = key
-            lastElapsed = snapshot.elapsed
+            lastElapsed = estimated
             lastDuration = snapshot.duration
             emit(.absorbedRepost(title: snapshot.title ?? ""))
             return
@@ -134,13 +211,13 @@ public final class Watcher {
         // one the user skipped away from.
         let autoNext = lastDuration > 0 && lastElapsed >= lastDuration - 3.0
         let previousPosition = lastElapsed
-        let rule = settings()
+        let rule = effectiveSettings(for: snapshot.app)
         if !SeekLogic.hasLength(snapshot.duration) && !SeekLogic.canSeekWithoutDuration(rule) {
             pendingKey = key
             pendingAutoNext = autoNext
             pendingPreviousPosition = previousPosition
             lastKey = key
-            lastElapsed = snapshot.elapsed
+            lastElapsed = estimated
             emit(.waitingForDuration(title: snapshot.title ?? "?", app: snapshot.app))
             return
         }
@@ -148,15 +225,96 @@ public final class Watcher {
         doSeek(snapshot, autoNext: autoNext, previousPosition: previousPosition)
     }
 
+    // MARK: - Live A-B Loop Evaluation & Adaptive Timer
+
+    /// Re-evaluates active A-B loop state after rules or toggles change.
+    /// When `seekIfOutsideBounds` is true and playback lies outside `[A, B)`, seeks immediately to A.
+    public func evaluateActiveLoop(for snapshot: Snapshot?, seekIfOutsideBounds: Bool) {
+        let currentTime = now()
+        guard isLoopsEnabled(),
+              let snapshot,
+              snapshot.identity != nil,
+              let rule = LoopRules.findMatchingRule(
+                  loopRules(),
+                  player: snapshot.app,
+                  trackTitle: snapshot.title
+              ),
+              let bounds = LoopRules.effectiveBounds(for: rule, duration: snapshot.duration) else {
+            clearActiveLoop()
+            return
+        }
+
+        activeLoopRule = rule
+        activeLoopBounds = bounds
+
+        if seekIfOutsideBounds {
+            let pos = SeekLogic.estimateElapsed(
+                elapsed: snapshot.elapsed,
+                rate: snapshot.rate,
+                timestamp: snapshot.timestamp,
+                now: currentTime,
+                duration: snapshot.duration
+            )
+            if pos < bounds.start || pos >= bounds.end {
+                performLoopSeek(snapshot: snapshot, bounds: bounds, manual: false, recordEvent: true, at: currentTime)
+            }
+        }
+    }
+
+    /// Invoked by an adaptive timer between reader snapshots for tight loop-back precision.
+    /// Returns the recommended delay until the next check while looping & playing, or `nil` if idle.
+    public func checkActiveLoopTimerTick(for snapshot: Snapshot?) -> TimeInterval? {
+        guard isLoopsEnabled(),
+              let rule = activeLoopRule,
+              let snapshot,
+              snapshot.identity != nil,
+              snapshot.rate > 0,
+              let bounds = LoopRules.effectiveBounds(for: rule, duration: snapshot.duration) else {
+            return nil
+        }
+
+        activeLoopBounds = bounds
+        let currentTime = now()
+        if isAuditioningLoop() || currentTime.timeIntervalSince(lastLoopSeekAt) < LoopRules.loopSeekCooldownSeconds {
+            return 0.25
+        }
+
+        let pos = SeekLogic.estimateElapsed(
+            elapsed: snapshot.elapsed,
+            rate: snapshot.rate,
+            timestamp: snapshot.timestamp,
+            now: currentTime,
+            duration: snapshot.duration
+        )
+        if LoopRules.shouldLoopBack(position: pos, start: bounds.start, end: bounds.end) {
+            performLoopSeek(snapshot: snapshot, bounds: bounds, manual: false, recordEvent: false, at: currentTime)
+            return 0.30
+        }
+        return LoopRules.nextCheckDelay(position: pos, end: bounds.end, rate: snapshot.rate)
+    }
+
+    // MARK: - Manual Actions
+
     /// Evaluates whether "Jump now" can run on `snapshot`, so the UI can reflect
     /// availability and show an accurate explanation before the user clicks.
     public func jumpEligibility(for snapshot: Snapshot?) -> JumpEligibility {
-        guard isEnabled() else { return .paused }
         guard let snapshot, snapshot.identity != nil else { return .noMedia }
+
+        if isLoopsEnabled(),
+           let matchedLoop = LoopRules.findMatchingRule(
+               loopRules(),
+               player: snapshot.app,
+               trackTitle: snapshot.title
+           ),
+           let bounds = LoopRules.effectiveBounds(for: matchedLoop, duration: snapshot.duration) {
+            return .readyForLoop(start: bounds.start, end: bounds.end)
+        }
+
+        guard isEnabled() else { return .paused }
         if ignoresPlayer(snapshot.app) {
             return .ignoredPlayer(snapshot.app ?? "That player")
         }
-        var rule = settings()
+        var rule = effectiveSettings(for: snapshot.app)
         rule.minDurationSeconds = 0
         guard SeekLogic.hasLength(snapshot.duration) || SeekLogic.canSeekWithoutDuration(rule) else {
             return .unknownDuration
@@ -164,19 +322,41 @@ public final class Watcher {
         return .ready
     }
 
-    /// Applies the rule to the song already playing. Bypasses dedup and min-length
-    /// guardrail, but still respects pause state, player ignore list, unknown length
-    /// (unless in Time mode without max-jump ceiling), and max-jump ceiling.
+    /// Applies the active rule to the song already playing.
+    /// If an enabled A-B loop matches, seeks straight to point A (even when Auto-jump is paused).
     @discardableResult
     public func jumpNow(_ snapshot: Snapshot?) -> String {
         guard let snapshot, let key = snapshot.identity, let title = snapshot.title else {
             return "Nothing is playing."
         }
+        let currentTime = now()
+
+        // A-B loop takes precedence for Jump Now -> Jump to A.
+        if isLoopsEnabled(),
+           let matchedLoop = LoopRules.findMatchingRule(
+               loopRules(),
+               player: snapshot.app,
+               trackTitle: snapshot.title
+           ),
+           let bounds = LoopRules.effectiveBounds(for: matchedLoop, duration: snapshot.duration) {
+            activeLoopRule = matchedLoop
+            activeLoopBounds = bounds
+            performLoopSeek(snapshot: snapshot, bounds: bounds, manual: true, recordEvent: true, at: currentTime)
+            return WatcherEvent.looped(
+                title: title,
+                artist: snapshot.artist,
+                app: snapshot.app,
+                start: bounds.start,
+                end: bounds.end,
+                manual: true
+            ).logMessage
+        }
+
         guard isEnabled() else { return "Seek is off." }
         guard !ignoresPlayer(snapshot.app) else {
             return "\(snapshot.app ?? "That player") is on the ignore list."
         }
-        var rule = settings()
+        var rule = effectiveSettings(for: snapshot.app)
         rule.minDurationSeconds = 0
         guard SeekLogic.hasLength(snapshot.duration) || SeekLogic.canSeekWithoutDuration(rule) else {
             return "No jump: track length unknown (live stream, ad, or no duration metadata)"
@@ -189,7 +369,7 @@ public final class Watcher {
         lastSeekKey = key
         lastSeekTitle = title
         lastSeekHadEmptyArtist = (snapshot.artist ?? "").isEmpty
-        lastSeekAt = now()
+        lastSeekAt = currentTime
         recordJump(title, target)
         onSeek?(title, target)
         let event = WatcherEvent.jumped(
@@ -205,12 +385,106 @@ public final class Watcher {
         return event.logMessage
     }
 
+    /// Restarts the currently playing track from `0:00` without triggering an automatic re-jump.
+    @discardableResult
+    public func restartTrack(_ snapshot: Snapshot?) -> String {
+        guard let snapshot, let key = snapshot.identity, let title = snapshot.title else {
+            return "Nothing is playing."
+        }
+        let currentTime = now()
+        _ = seek(0)
+        lastSeekKey = key
+        lastSeekTitle = title
+        lastSeekHadEmptyArtist = (snapshot.artist ?? "").isEmpty
+        lastSeekAt = currentTime
+        lastLoopSeekAt = currentTime
+        let event = WatcherEvent.restarted(title: title, artist: snapshot.artist, app: snapshot.app)
+        emit(event)
+        return event.logMessage
+    }
+
     /// Direct interactive scrub on the timeline to an explicit position in seconds.
     @discardableResult
     public func seekManual(to seconds: Double, snapshot: Snapshot?) -> Bool {
         guard let snapshot, SeekLogic.hasLength(snapshot.duration) else { return false }
         let clamped = min(max(seconds, 0), max(0, snapshot.duration - 1))
+        lastLoopSeekAt = now()
         return seek(clamped)
+    }
+
+    /// Live seek during A-B loop auditioning; resets loop cooldown and dedup timestamps.
+    @discardableResult
+    public func seekLive(to seconds: Double, expectedPlayer: String?, snapshot: Snapshot?) -> Bool {
+        guard let snapshot, snapshot.identity != nil else { return false }
+        if let expectedPlayer, !expectedPlayer.isEmpty,
+           let actual = snapshot.app,
+           actual.caseInsensitiveCompare(expectedPlayer) != .orderedSame {
+            return false
+        }
+        let maxPos = SeekLogic.hasLength(snapshot.duration) ? max(0, snapshot.duration - 0.5) : Double.greatestFiniteMagnitude
+        let clamped = min(max(seconds, 0), maxPos)
+        let currentTime = now()
+        lastLoopSeekAt = currentTime
+        lastSeekKey = snapshot.identity
+        lastSeekAt = currentTime
+        return seek(clamped)
+    }
+
+    // MARK: - Private Helpers
+
+    private func effectiveSettings(for player: String?) -> SeekSettings {
+        PlayerRules.effective(global: settings(), override: playerRule(player))
+    }
+
+    private func checkLoopBoundary(
+        snapshot: Snapshot,
+        bounds: (start: Double, end: Double),
+        estimatedElapsed: Double,
+        at currentTime: Date
+    ) {
+        guard snapshot.rate > 0 else { return }
+        guard !isAuditioningLoop() else { return }
+        guard currentTime.timeIntervalSince(lastLoopSeekAt) >= LoopRules.loopSeekCooldownSeconds else { return }
+        if LoopRules.shouldLoopBack(position: estimatedElapsed, start: bounds.start, end: bounds.end) {
+            performLoopSeek(snapshot: snapshot, bounds: bounds, manual: false, recordEvent: false, at: currentTime)
+        }
+    }
+
+    private func performLoopSeek(
+        snapshot: Snapshot,
+        bounds: (start: Double, end: Double),
+        manual: Bool,
+        recordEvent: Bool,
+        at currentTime: Date
+    ) {
+        let title = snapshot.title ?? "?"
+        _ = seek(bounds.start)
+        lastLoopSeekAt = currentTime
+        lastSeekKey = snapshot.identity
+        lastSeekTitle = title
+        lastSeekHadEmptyArtist = (snapshot.artist ?? "").isEmpty
+        lastSeekAt = currentTime
+
+        if recordEvent {
+            recordJump(title, bounds.start)
+            onSeek?(title, bounds.start)
+            emit(.looped(
+                title: title,
+                artist: snapshot.artist,
+                app: snapshot.app,
+                start: bounds.start,
+                end: bounds.end,
+                manual: manual
+            ))
+        } else {
+            onState?("LOOP SEEK \(title) → \(LoopRules.formatTimestamp(bounds.start)) (end \(LoopRules.formatTimestamp(bounds.end)))")
+        }
+    }
+
+    private func clearActiveLoop() {
+        activeLoopRule = nil
+        activeLoopBounds = nil
+        lastLoopSeekAt = .distantPast
     }
 
     private func doSeek(_ snapshot: Snapshot, autoNext: Bool, previousPosition: Double) {
@@ -225,7 +499,7 @@ public final class Watcher {
             return
         }
 
-        let rule = settings()
+        let rule = effectiveSettings(for: snapshot.app)
 
         if autoNext, !rule.seekOnAutoNext {
             remember(snapshot)

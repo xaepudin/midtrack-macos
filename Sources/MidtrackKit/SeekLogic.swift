@@ -83,10 +83,11 @@ public enum SeekPresets {
     }
 
     public static let time: [TimePreset] = [
+        TimePreset(seconds: 15),
         TimePreset(seconds: 30),
+        TimePreset(seconds: 45),
         TimePreset(seconds: 60),
         TimePreset(seconds: 90),
-        TimePreset(seconds: 120),
     ]
 
     public static let percent: [PercentPreset] = [
@@ -97,7 +98,8 @@ public enum SeekPresets {
     ]
 
     public static let random: [RandomPreset] = [
-        RandomPreset(minPercent: 15, maxPercent: 45),
+        RandomPreset(minPercent: 10, maxPercent: 30),
+        RandomPreset(minPercent: 15, maxPercent: 50),
         RandomPreset(minPercent: 20, maxPercent: 60),
         RandomPreset(minPercent: 30, maxPercent: 70),
     ]
@@ -160,10 +162,43 @@ public enum SeekLogic {
         return min(max(target, 0.5), max(ceiling, 1))
     }
 
+    /// Extrapolates the live playback position at `now` from a MediaRemote snapshot's
+    /// `(elapsed, rate, timestamp)`. When playing (`rate > 0`) and `timestamp > 0`,
+    /// advances by `(now - timestamp) * rate` and clamps to `[0, duration]` when known.
+    public static func estimateElapsed(
+        elapsed: Double,
+        rate: Double,
+        timestamp: Double,
+        now: Date = Date(),
+        duration: Double = -1
+    ) -> Double {
+        let base = max(0, elapsed.isFinite ? elapsed : 0)
+        var estimated = base
+        if rate > 0, rate.isFinite, timestamp > 0, timestamp.isFinite {
+            let delta = max(0, now.timeIntervalSince1970 - timestamp)
+            estimated = base + delta * rate
+        }
+        if duration > 0, duration.isFinite {
+            return min(estimated, duration)
+        }
+        return estimated
+    }
+
     /// `m:ss`, e.g. `1:05`.
     public static func format(_ seconds: Double) -> String {
         let total = Int(max(0, seconds))
         return "\(total / 60):\(String(format: "%02d", total % 60))"
+    }
+
+    /// Compact label for badges and per-app rows: `"1:00"`, `"20%"`, or `"15–60%"`.
+    public static func compactModeLabel(_ settings: SeekSettings) -> String {
+        switch settings.mode {
+        case .absolute: return format(Double(clamp(settings.absoluteSeconds, 1...7200)))
+        case .relative: return "\(clamp(settings.relativePercent, 1...99))%"
+        case .random:
+            let window = settings.window
+            return "\(window.lowerBound)–\(window.upperBound)%"
+        }
     }
 
     /// "20%" / "1:30" / "random 15–60%" — one short label for compact surfaces.

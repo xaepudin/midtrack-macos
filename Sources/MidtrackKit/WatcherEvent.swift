@@ -53,23 +53,36 @@ public enum SkipReason: Equatable, Sendable {
 /// Pre-click readiness of the "Jump Now" action for the current snapshot.
 public enum JumpEligibility: Equatable, Sendable {
     case ready
+    case readyForLoop(start: Double, end: Double)
     case paused
     case noMedia
     case ignoredPlayer(String)
     case unknownDuration
 
-    public var isReady: Bool { self == .ready }
+    public var isReady: Bool {
+        switch self {
+        case .ready, .readyForLoop: return true
+        default: return false
+        }
+    }
+
+    public var isLoopJump: Bool {
+        if case .readyForLoop = self { return true }
+        return false
+    }
 
     public var helpText: String {
         switch self {
         case .ready:
-            return "Jump the current track to the configured target"
+            return "Jump the current track to the configured target (⌘J)"
+        case .readyForLoop(let start, let end):
+            return "Jump to loop start A (\(LoopRules.formatTimestamp(start))–\(LoopRules.formatTimestamp(end))) (⌘J)"
         case .paused:
-            return "Resume Midtrack first — jumping is paused"
+            return "Resume Auto-jump first — jumping is paused"
         case .noMedia:
             return "Nothing is playing"
         case .ignoredPlayer(let player):
-            return "\(player) is ignored — enable it in Players to jump its tracks"
+            return "\(player) is filtered out in Players"
         case .unknownDuration:
             return "Cannot jump a live stream or track with unknown length"
         }
@@ -86,6 +99,13 @@ public enum WatcherEvent: Equatable, Sendable {
                 duration: Double,
                 previousElapsed: Double,
                 manual: Bool)
+    case looped(title: String,
+                artist: String?,
+                app: String?,
+                start: Double,
+                end: Double,
+                manual: Bool)
+    case restarted(title: String, artist: String?, app: String?)
     case skipped(title: String, artist: String?, app: String?, reason: SkipReason)
     case ignoredPlayer(app: String?)
     case waitingForDuration(title: String, app: String?)
@@ -100,11 +120,15 @@ public enum WatcherEvent: Equatable, Sendable {
             return "Baseline · next track jumps"
         case .jumped(_, _, _, let target, _, _, let manual):
             return manual ? "Jumped to \(SeekLogic.format(target)) (manual)" : "Jumped to \(SeekLogic.format(target))"
+        case .looped(_, _, _, let start, let end, _):
+            return "Looping · \(LoopRules.formatTimestamp(start))–\(LoopRules.formatTimestamp(end))"
+        case .restarted:
+            return "Restarted to 0:00"
         case .skipped(_, _, _, let reason):
             return reason.userSummary
         case .ignoredPlayer(let app):
             let name = (app?.isEmpty == false) ? app! : "This player"
-            return "\(name) is ignored"
+            return "\(name) is filtered out"
         case .waitingForDuration:
             return "Waiting for track length…"
         case .absorbedRepost:
@@ -128,6 +152,11 @@ public enum WatcherEvent: Equatable, Sendable {
             }
             return "SEEK \(title) → \(SeekLogic.format(target)) "
                 + "(dur \(Int(duration))s, was \(Int(previousElapsed))s) [\(app ?? "")]"
+        case .looped(let title, _, let app, let start, let end, let manual):
+            let tag = manual ? "LOOP SEEK (manual)" : "LOOP SEEK"
+            return "\(tag) \(title) → \(LoopRules.formatTimestamp(start))–\(LoopRules.formatTimestamp(end)) [\(app ?? "")]"
+        case .restarted(let title, _, let app):
+            return "RESTART (manual) \(title) → 0:00 [\(app ?? "")]"
         case .skipped(let title, _, _, let reason):
             switch reason {
             case .duplicateWithinWindow:
@@ -153,6 +182,8 @@ public enum WatcherEvent: Equatable, Sendable {
 public struct ActivityEntry: Identifiable, Equatable, Sendable {
     public enum Kind: String, CaseIterable, Sendable {
         case jumped
+        case looped
+        case restarted
         case skipped
         case baseline
         case ignored
@@ -193,7 +224,25 @@ public struct ActivityEntry: Identifiable, Equatable, Sendable {
                 title: title,
                 artist: artist,
                 player: app,
-                detail: manual ? "Jumped to \(SeekLogic.format(target)) (manual)" : "Jumped to \(SeekLogic.format(target))"
+                detail: manual ? "Manual jump to \(SeekLogic.format(target))" : "Jumped to \(SeekLogic.format(target))"
+            )
+        case .looped(let title, let artist, let app, let start, let end, _):
+            return ActivityEntry(
+                date: date,
+                kind: .looped,
+                title: title,
+                artist: artist,
+                player: app,
+                detail: "A-B loop \(LoopRules.formatTimestamp(start))–\(LoopRules.formatTimestamp(end))"
+            )
+        case .restarted(let title, let artist, let app):
+            return ActivityEntry(
+                date: date,
+                kind: .restarted,
+                title: title,
+                artist: artist,
+                player: app,
+                detail: "Restarted to 0:00"
             )
         case .skipped(let title, let artist, let app, let reason):
             return ActivityEntry(
@@ -221,7 +270,7 @@ public struct ActivityEntry: Identifiable, Equatable, Sendable {
                 title: name,
                 artist: nil,
                 player: name,
-                detail: "Ignored player"
+                detail: "Filtered out by scope"
             )
         case .waitingForDuration, .absorbedRepost, .mediaGapKeepingBaseline, .baselineReset:
             return nil

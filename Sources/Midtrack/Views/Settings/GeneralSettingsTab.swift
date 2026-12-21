@@ -1,3 +1,4 @@
+import MidtrackKit
 import SwiftUI
 
 struct GeneralSettingsTab: View {
@@ -8,6 +9,19 @@ struct GeneralSettingsTab: View {
         @Bindable var loginItem = model.loginItem
 
         Form {
+            Section("Appearance") {
+                Picker("Midtrack Studio Theme", selection: $model.themeMode) {
+                    ForEach(ThemeMode.allCases) { theme in
+                        Text(theme.title).tag(theme)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Text("Switch between Precision Audio Light, Signature Studio Dark, or follow macOS appearance.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Startup & Window") {
                 Toggle("Launch Midtrack at login", isOn: $loginItem.launchAtLogin)
                     .disabled(!loginItem.isBundledApp)
@@ -27,8 +41,8 @@ struct GeneralSettingsTab: View {
             }
 
             Section("Playback") {
-                Toggle("Jump when track finishes naturally", isOn: $model.settings.seekOnAutoNext)
-                Text("When off, Midtrack only jumps tracks you manually skip to.")
+                Toggle("Also jump on natural track end", isOn: $model.settings.seekOnAutoNext)
+                Text("Jump when a song finishes and advances automatically, not just manual skips.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -46,7 +60,7 @@ struct GeneralSettingsTab: View {
             }
         }
         .formStyle(.grouped)
-        .frame(height: 460)
+        .frame(height: 610)
         .confirmationDialog(
             "Reset jump rules to defaults?",
             isPresented: $confirmReset,
@@ -57,7 +71,7 @@ struct GeneralSettingsTab: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This resets jump mode, offset, and guardrails to their defaults. Your ignored players list is preserved.")
+            Text("This resets global jump mode, target, and guardrails to their defaults. Your players, per-app rules, and A-B loops are preserved.")
         }
     }
 }

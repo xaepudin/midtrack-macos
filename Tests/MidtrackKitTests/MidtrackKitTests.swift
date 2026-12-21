@@ -730,4 +730,282 @@ final class WatcherTests: XCTestCase {
         watcher.tick(snap("B", 200, 0.5))
         XCTAssertEqual(seeks, [90])
     }
+
+    // MARK: - 3-Way App Scope, Per-App Rules & Restart
+
+    func testSelectedScopeOnlyJumpsAllowedPlayers() {
+        Prefs.scopeMode = .selected
+        Prefs.selectedPlayers = ["Spotify"]
+
+        watcher.tick(snap("Song A", 200, 0, app: "Spotify"))
+        watcher.tick(snap("Song B", 200, 0, app: "YouTube Music"))
+        XCTAssertTrue(seeks.isEmpty, "YouTube Music is not in selectedPlayers")
+
+        watcher.tick(snap("Song C", 200, 0, app: "Spotify"))
+        XCTAssertEqual(seeks, [40])
+    }
+
+    func testPerAppJumpRuleOverridesGlobalRule() {
+        Prefs.mode = .relative
+        Prefs.relativePercent = 20
+        Prefs.setPlayerRule(
+            PlayerRule(
+                mode: .absolute,
+                absoluteSeconds: 75,
+                relativePercent: 20,
+                randomMin: 15,
+                randomMax: 60,
+                seekOnAutoNext: true
+            ),
+            for: "Spotify"
+        )
+
+        watcher.tick(snap("Song A", 200, 0, app: "Spotify"))
+        watcher.tick(snap("Song B", 200, 0, app: "Spotify"))
+        watcher.tick(snap("Song C", 200, 0, app: "YouTube Music"))
+
+        XCTAssertEqual(seeks, [75, 40])
+    }
+
+    func testRestartTrackSeeksToZeroAndUpdatesDedup() {
+        watcher.tick(snap("Song A", 200, 0))
+        watcher.tick(snap("Song B", 200, 0))
+        XCTAssertEqual(seeks, [40])
+
+        let message = watcher.restartTrack(snap("Song B", 200, 55))
+        XCTAssertTrue(message.contains("RESTART"))
+        XCTAssertEqual(seeks, [40, 0])
+    }
+
+    // MARK: - A-B Loop Engine
+
+    func testABLoopOverridesAutoJumpAndExcludedScope() {
+        Prefs.scopeMode = .excluded
+        Prefs.excludedPlayers = ["YouTube Music"]
+        Prefs.loopsEnabled = true
+        Prefs.upsertLoopRule(LoopRule(
+            id: "loop-1",
+            player: "YouTube Music",
+            titleQuery: "Nights Like This",
+            matchMode: .contains,
+            startSeconds: 45,
+            endSeconds: 90,
+            enabled: true
+        ))
+
+        watcher.tick(snap("Intro", 200, 10, app: "Spotify"))
+        watcher.tick(snap("Nights Like This (Official)", 214, 0, app: "YouTube Music"))
+
+        XCTAssertEqual(seeks, [45], "A-B loop must jump to A even when app is excluded from Auto-jump")
+        XCTAssertEqual(watcher.activeLoopRule?.id, "loop-1")
+    }
+
+    func testABLoopLoopsBackNearBoundaryWithExtrapolationAndCooldown() {
+        Prefs.loopsEnabled = true
+        Prefs.upsertLoopRule(LoopRule(
+            id: "loop-1",
+            player: "YouTube Music",
+            titleQuery: "Nights Like This",
+            matchMode: .contains,
+            startSeconds: 45,
+            endSeconds: 90,
+            enabled: true
+        ))
+
+        watcher.tick(snap("Prev", 200, 10))
+        let startSnap = snap("Nights Like This", 214, 0)
+        watcher.tick(startSnap)
+        XCTAssertEqual(seeks, [45])
+
+        // Advance clock by 44.9s from a snapshot recorded at elapsed=45 -> estimated 89.9s >= 90 - 0.15s.
+        let playingSnap = snap("Nights Like This", 214, 45, rate: 1)
+        currentDate = currentDate.addingTimeInterval(44.9)
+        let delay = watcher.checkActiveLoopTimerTick(for: playingSnap)
+        XCTAssertEqual(seeks, [45, 45])
+        XCTAssertNotNil(delay)
+
+        // Immediately ticking again inside 1.2s cooldown must NOT double-seek.
+        currentDate = currentDate.addingTimeInterval(0.3)
+        _ = watcher.checkActiveLoopTimerTick(for: playingSnap)
+        XCTAssertEqual(seeks, [45, 45])
+    }
+
+    func testABLoopSuppressesLoopBackWhileAuditioning() {
+        Prefs.loopsEnabled = true
+        Prefs.upsertLoopRule(LoopRule(
+            id: "loop-1",
+            player: "YouTube Music",
+            titleQuery: "Nights Like This",
+            matchMode: .contains,
+            startSeconds: 45,
+            endSeconds: 90,
+            enabled: true
+        ))
+        var auditioning = false
+        watcher.isAuditioningLoop = { auditioning }
+
+        watcher.tick(snap("Prev", 200, 10))
+        watcher.tick(snap("Nights Like This", 214, 0))
+        XCTAssertEqual(seeks, [45])
+
+        auditioning = true
+        currentDate = currentDate.addingTimeInterval(5)
+        watcher.tick(snap("Nights Like This", 214, 90.0))
+        XCTAssertEqual(seeks, [45], "Loop-back must pause while user is scrubbing in Loop Editor")
+    }
+
+    func testJumpNowJumpsToLoopPointAEvenWhenAutoJumpIsOff() {
+        Prefs.enabled = false
+        Prefs.loopsEnabled = true
+        Prefs.upsertLoopRule(LoopRule(
+            id: "loop-1",
+            player: "YouTube Music",
+            titleQuery: "Nights Like This",
+            matchMode: .contains,
+            startSeconds: 45,
+            endSeconds: 90,
+            enabled: true
+        ))
+
+        let track = snap("Nights Like This", 214, 10)
+        XCTAssertEqual(watcher.jumpEligibility(for: track), .readyForLoop(start: 45, end: 90))
+        let msg = watcher.jumpNow(track)
+        XCTAssertTrue(msg.contains("LOOP SEEK (manual)"))
+        XCTAssertEqual(seeks, [45])
+    }
+
+    func testEvaluateActiveLoopSeeksImmediatelyWhenOutsideBounds() {
+        Prefs.loopsEnabled = true
+        let track = snap("Nights Like This", 214, 15)
+        watcher.tick(track)
+        XCTAssertTrue(seeks.isEmpty)
+
+        Prefs.upsertLoopRule(LoopRule(
+            id: "loop-1",
+            player: "YouTube Music",
+            titleQuery: "Nights Like This",
+            matchMode: .contains,
+            startSeconds: 45,
+            endSeconds: 90,
+            enabled: true
+        ))
+        watcher.evaluateActiveLoop(for: track, seekIfOutsideBounds: true)
+        XCTAssertEqual(seeks, [45])
+        XCTAssertEqual(watcher.activeLoopRule?.id, "loop-1")
+    }
+}
+
+final class LoopAndScopeDomainTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        resetPreferences()
+    }
+
+    override func tearDown() {
+        Prefs.store.removePersistentDomain(forName: testSuite)
+        super.tearDown()
+    }
+
+    func testAppScopeAllowsRules() {
+        XCTAssertTrue(AppScope.allows(mode: .all, selected: [], excluded: ["Chrome"], player: "Chrome"))
+        XCTAssertTrue(AppScope.allows(mode: .selected, selected: ["Spotify"], excluded: [], player: "Spotify"))
+        XCTAssertFalse(AppScope.allows(mode: .selected, selected: ["Spotify"], excluded: [], player: "Chrome"))
+        XCTAssertFalse(AppScope.allows(mode: .selected, selected: ["Spotify"], excluded: [], player: nil))
+        XCTAssertTrue(AppScope.allows(mode: .excluded, selected: [], excluded: ["Chrome"], player: "Spotify"))
+        XCTAssertFalse(AppScope.allows(mode: .excluded, selected: [], excluded: ["Chrome"], player: "Chrome"))
+        XCTAssertTrue(AppScope.allows(mode: .excluded, selected: [], excluded: ["Chrome"], player: nil))
+    }
+
+    func testLegacyIgnoredPlayersMigratesImplicitlyToExcludedScope() {
+        XCTAssertEqual(Prefs.scopeMode, .all)
+        Prefs.ignoredPlayers = ["Google Chrome"]
+        XCTAssertEqual(Prefs.scopeMode, .excluded)
+        XCTAssertFalse(Prefs.isPlayerAllowed("Google Chrome"))
+        XCTAssertTrue(Prefs.isPlayerAllowed("Spotify"))
+    }
+
+    func testLoopMatchingPrefersExactOverContainsAndLongerQuery() {
+        let broad = LoopRule(id: "broad", player: "YouTube Music", titleQuery: "nights", matchMode: .contains, startSeconds: 10, endSeconds: 30)
+        let narrow = LoopRule(id: "narrow", player: "YouTube Music", titleQuery: "nights like this", matchMode: .contains, startSeconds: 20, endSeconds: 50)
+        let exact = LoopRule(id: "exact", player: "YouTube Music", titleQuery: "nights like this", matchMode: .exact, startSeconds: 45, endSeconds: 90)
+
+        XCTAssertEqual(
+            LoopRules.findMatchingRule([broad, narrow], player: "YouTube Music", trackTitle: "Nights Like This (Acoustic)")?.id,
+            "narrow"
+        )
+        XCTAssertEqual(
+            LoopRules.findMatchingRule([broad, narrow, exact], player: "YouTube Music", trackTitle: "  NIGHTS LIKE THIS ")?.id,
+            "exact"
+        )
+        XCTAssertNil(LoopRules.findMatchingRule([broad, narrow, exact], player: "Spotify", trackTitle: "Nights Like This"))
+    }
+
+    func testLoopEffectiveBoundsClampsBeforeTrackEnd() {
+        let rule = LoopRule(player: "Spotify", titleQuery: "Test", startSeconds: 30, endSeconds: 120)
+        let normal = LoopRules.effectiveBounds(for: rule, duration: 200)
+        XCTAssertEqual(normal?.start, 30)
+        XCTAssertEqual(normal?.end, 120)
+
+        let clamped = LoopRules.effectiveBounds(for: rule, duration: 100)
+        XCTAssertEqual(clamped?.start, 30)
+        XCTAssertEqual(clamped?.end ?? -1, 99.5, accuracy: 0.001)
+
+        XCTAssertNil(LoopRules.effectiveBounds(for: rule, duration: 30.5))
+    }
+
+    func testTimestampParsingAndFormatting() {
+        XCTAssertEqual(LoopRules.parseTimestamp("0:00"), 0)
+        XCTAssertEqual(LoopRules.parseTimestamp("45"), 45)
+        XCTAssertEqual(LoopRules.parseTimestamp("1:30"), 90)
+        XCTAssertEqual(LoopRules.parseTimestamp("1:02:03"), 3723)
+        XCTAssertNil(LoopRules.parseTimestamp(""))
+        XCTAssertNil(LoopRules.parseTimestamp("-5"))
+        XCTAssertNil(LoopRules.parseTimestamp("1:75"))
+        XCTAssertNil(LoopRules.parseTimestamp("abc"))
+
+        XCTAssertEqual(LoopRules.formatTimestamp(45), "0:45")
+        XCTAssertEqual(LoopRules.formatTimestamp(90), "1:30")
+        XCTAssertEqual(LoopRules.formatTimestamp(3723), "1:02:03")
+    }
+
+    func testLoopRulesPersistenceRoundTrip() {
+        let rule = LoopRule(
+            id: "uuid-abc",
+            player: "YouTube Music",
+            titleQuery: "Lorem; Ipsum = 100% 🎵",
+            matchMode: .exact,
+            startSeconds: 45,
+            endSeconds: 125,
+            enabled: false,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        Prefs.upsertLoopRule(rule)
+        XCTAssertEqual(Prefs.loopRules, [rule])
+
+        Prefs.setLoopRuleEnabled(id: "uuid-abc", enabled: true)
+        XCTAssertEqual(Prefs.loopRules.first?.enabled, true)
+
+        Prefs.deleteLoopRule(id: "uuid-abc")
+        XCTAssertTrue(Prefs.loopRules.isEmpty)
+    }
+
+    func testEstimateElapsedExtrapolatesOnlyWhenPlayingWithTimestamp() {
+        let baseDate = Date(timeIntervalSince1970: 1_000_000)
+        let later = baseDate.addingTimeInterval(10)
+        XCTAssertEqual(
+            SeekLogic.estimateElapsed(elapsed: 30, rate: 1, timestamp: baseDate.timeIntervalSince1970, now: later, duration: 200),
+            40,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            SeekLogic.estimateElapsed(elapsed: 30, rate: 0, timestamp: baseDate.timeIntervalSince1970, now: later, duration: 200),
+            30,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            SeekLogic.estimateElapsed(elapsed: 195, rate: 1, timestamp: baseDate.timeIntervalSince1970, now: later, duration: 200),
+            200,
+            accuracy: 0.001
+        )
+    }
 }
