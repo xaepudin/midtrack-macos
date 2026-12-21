@@ -2,25 +2,25 @@ import AppKit
 import SwiftUI
 
 extension View {
-    /// Restrained native macOS inset surface for grouping controls cleanly.
-    func midtrackCard(padding: CGFloat = 16, cornerRadius: CGFloat = 12) -> some View {
+    /// Midtrack Studio tonal card surface with subtle border and continuous corners.
+    func midtrackCard(padding: CGFloat = 16, cornerRadius: CGFloat = 16) -> some View {
         self
             .padding(padding)
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                    .fill(MidtrackTheme.card)
+                    .strokeBorder(MidtrackTheme.outlineVariant.opacity(0.7), lineWidth: 1)
             )
     }
 
-    /// Subtle inner surface used inside the compact menu bar popover.
-    func midtrackInset(padding: CGFloat = 12, cornerRadius: CGFloat = 10) -> some View {
+    /// Elevated tonal inset used inside cards and the compact menu bar popover.
+    func midtrackInset(padding: CGFloat = 12, cornerRadius: CGFloat = 12) -> some View {
         self
             .padding(padding)
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Color.primary.opacity(0.045))
-                    .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+                    .fill(MidtrackTheme.surfaceHigh.opacity(0.75))
+                    .strokeBorder(MidtrackTheme.outlineVariant.opacity(0.6), lineWidth: 1)
             )
     }
 }
@@ -41,11 +41,11 @@ struct PlayerIconView: View {
                 .accessibilityHidden(true)
         } else {
             Image(systemName: "music.note.house.fill")
-                .font(.system(size: size * 0.56, weight: .medium))
-                .foregroundStyle(.secondary)
+                .font(.system(size: size * 0.54, weight: .medium))
+                .foregroundStyle(MidtrackTheme.primary)
                 .frame(width: size, height: size)
                 .background(
-                    Color.primary.opacity(0.07),
+                    MidtrackTheme.primaryContainer.opacity(0.65),
                     in: RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
                 )
                 .accessibilityHidden(true)
@@ -53,55 +53,123 @@ struct PlayerIconView: View {
     }
 }
 
-/// One-click chip displaying the active player and toggling whether Midtrack jumps or ignores it.
-struct PlayerToggleChip: View {
-    let playerName: String
-    let isActive: Bool
+/// Studio pill badge for counts, scope status, or loop ranges.
+struct StudioBadgePill: View {
+    let text: String
+    var foreground: Color = MidtrackTheme.onPrimaryContainer
+    var background: Color = MidtrackTheme.primaryContainer
+    var dotColor: Color? = nil
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if let dotColor {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+            }
+            Text(text)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .foregroundStyle(foreground)
+        .background(Capsule().fill(background))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
+    }
+}
+
+/// Studio preset / filter chip with crisp hover feedback.
+struct StudioChipButton: View {
+    let label: String
+    let isSelected: Bool
+    var systemImage: String? = nil
+    var tint: Color = MidtrackTheme.primary
     let action: () -> Void
 
     @State private var isHovering = false
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 5) {
-                PlayerIconView(playerName: playerName, size: 15)
-                Text(playerName)
-                    .font(.caption.weight(.medium))
+            HStack(spacing: 4) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                Text(label)
+                    .font(.caption.weight(isSelected ? .semibold : .medium).monospacedDigit())
                     .lineLimit(1)
-                    .truncationMode(.tail)
-                Image(systemName: isActive ? "checkmark.circle.fill" : "slash.circle.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(isActive ? Color.green : Color.orange)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .foregroundStyle(isActive ? Color.primary : Color.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .foregroundStyle(isSelected ? MidtrackTheme.onPrimary : MidtrackTheme.onSurface)
             .background(
-                Capsule()
-                    .fill(backgroundFill)
-                    .strokeBorder(borderColor, lineWidth: 1)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(isSelected ? tint : (isHovering ? MidtrackTheme.surfaceHighest : MidtrackTheme.surfaceHigh))
+                    .strokeBorder(
+                        isSelected ? tint : MidtrackTheme.outlineVariant.opacity(isHovering ? 1 : 0.7),
+                        lineWidth: 1
+                    )
             )
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
-        .help(isActive
-              ? "\(playerName) is active. Click to ignore tracks from \(playerName)."
-              : "\(playerName) is ignored. Click to resume jumping tracks from \(playerName).")
-        .accessibilityLabel("\(playerName), \(isActive ? "active" : "ignored")")
-        .accessibilityHint(isActive ? "Click to ignore this player" : "Click to activate this player")
     }
+}
 
-    private var backgroundFill: Color {
-        if !isActive {
-            return Color.orange.opacity(isHovering ? 0.20 : 0.12)
-        }
-        return Color.primary.opacity(isHovering ? 0.10 : 0.06)
-    }
+/// Studio segmented bar mirroring `song-seeker`'s pill-shaped segmented toggle group.
+struct StudioSegmentedPicker<Option: Hashable & Identifiable>: View {
+    let options: [Option]
+    @Binding var selection: Option
+    let title: (Option) -> String
+    var systemImage: ((Option) -> String?)? = nil
+    var compact: Bool = false
 
-    private var borderColor: Color {
-        if !isActive {
-            return Color.orange.opacity(0.35)
+    @State private var hovered: Option?
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(options) { option in
+                let isSelected = selection == option
+                let isHovered = hovered == option
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        selection = option
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if let icon = systemImage?(option) {
+                            Image(systemName: icon)
+                                .font(.system(size: compact ? 11 : 12, weight: .semibold))
+                        }
+                        Text(title(option))
+                            .font((compact ? Font.caption : Font.callout).weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, compact ? 6 : 8)
+                    .padding(.horizontal, 8)
+                    .foregroundStyle(isSelected ? MidtrackTheme.onPrimary : MidtrackTheme.onSurface)
+                    .background(
+                        Capsule()
+                            .fill(isSelected
+                                  ? MidtrackTheme.primary
+                                  : (isHovered ? MidtrackTheme.surfaceHighest : Color.clear))
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    hovered = hovering ? option : (hovered == option ? nil : hovered)
+                }
+            }
         }
-        return Color.primary.opacity(isHovering ? 0.14 : 0.08)
+        .padding(3)
+        .background(Capsule().fill(MidtrackTheme.surfaceHigh))
+        .overlay(
+            Capsule().strokeBorder(MidtrackTheme.outlineVariant.opacity(0.65), lineWidth: 1)
+        )
     }
 }

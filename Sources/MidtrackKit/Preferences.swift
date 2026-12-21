@@ -1,9 +1,10 @@
 import Foundation
 import os
 
-/// Persisted settings for Midtrack's rule, ignore list, launch behavior, and last jump.
+/// Persisted settings for Midtrack's jump rules, player scope, per-app overrides,
+/// A-B loop rules, theme, launch behavior, and last jump.
 public enum Prefs {
-    public enum Mode: String, CaseIterable, Identifiable, Sendable {
+    public enum Mode: String, CaseIterable, Identifiable, Sendable, Codable {
         case absolute
         case relative
         case random
@@ -15,6 +16,14 @@ public enum Prefs {
             case .absolute: return "Time"
             case .relative: return "Percent"
             case .random: return "Random"
+            }
+        }
+
+        public var systemImage: String {
+            switch self {
+            case .absolute: return "timer"
+            case .relative: return "percent"
+            case .random: return "shuffle"
             }
         }
     }
@@ -65,6 +74,8 @@ public enum Prefs {
 
     private enum Key {
         static let enabled = "enabled"
+        static let loopsEnabled = "loopsEnabled"
+        static let masterPaused = "masterPaused"
         static let mode = "mode"
         static let absoluteSeconds = "absoluteSeconds"
         static let relativePercent = "relativePercent"
@@ -76,18 +87,54 @@ public enum Prefs {
         static let maxTargetPercent = "maxTargetPercent"
         static let lastJumpTitle = "lastJumpTitle"
         static let lastJumpAt = "lastJumpAt"
+        static let appScopeMode = "appScopeMode"
+        static let selectedPlayersV2 = "selectedPlayersV2"
         static let ignoredPlayers = "ignoredPlayers"
         static let seenPlayers = "seenPlayers"
+        static let playerRuleOverrides = "playerRuleOverrides"
+        static let loopRules = "loopRules"
+        static let themeMode = "themeMode"
         static let openWindowOnLaunch = "openWindowOnLaunch"
         static let hasCompletedOnboarding = "HasCompletedOnboarding"
     }
 
-    /// Master switch. When off the watcher still tracks track changes so that
+    // MARK: - Master & Feature Switches
+
+    /// Auto-jump switch. When off the watcher still tracks track changes so that
     /// re-enabling mid-song does not yank the track that is playing.
     public static var enabled: Bool {
         get { store.object(forKey: Key.enabled) as? Bool ?? true }
-        set { store.set(newValue, forKey: Key.enabled) }
+        set {
+            store.set(newValue, forKey: Key.enabled)
+            if newValue { store.set(false, forKey: Key.masterPaused) }
+        }
     }
+
+    /// Independent A-B loops master switch (works even when Auto-jump is off).
+    public static var loopsEnabled: Bool {
+        get { store.object(forKey: Key.loopsEnabled) as? Bool ?? true }
+        set {
+            store.set(newValue, forKey: Key.loopsEnabled)
+            if newValue { store.set(false, forKey: Key.masterPaused) }
+        }
+    }
+
+    /// Global pause that pauses both Auto-jump and A-B loops without losing their individual toggles.
+    public static var masterPaused: Bool {
+        get { store.object(forKey: Key.masterPaused) as? Bool ?? false }
+        set { store.set(newValue, forKey: Key.masterPaused) }
+    }
+
+    /// True when Auto-jump should actively seek on track changes.
+    public static var effectiveJumpEnabled: Bool { !masterPaused && enabled }
+
+    /// True when A-B loops should actively monitor and loop matching tracks.
+    public static var effectiveLoopsEnabled: Bool { !masterPaused && loopsEnabled }
+
+    /// True when either Auto-jump or A-B loops is on and not globally paused.
+    public static var isServiceActive: Bool { !masterPaused && (enabled || loopsEnabled) }
+
+    // MARK: - Global Jump Rule
 
     public static var mode: Mode {
         get { Mode(rawValue: store.string(forKey: Key.mode) ?? "") ?? .relative }
@@ -152,6 +199,12 @@ public enum Prefs {
         set { store.set(newValue, forKey: Key.lastJumpAt) }
     }
 
+    /// Visual appearance preference (System, Light, or Dark).
+    public static var themeMode: ThemeMode {
+        get { ThemeMode(rawValue: store.string(forKey: Key.themeMode) ?? "") ?? .system }
+        set { store.set(newValue.rawValue, forKey: Key.themeMode) }
+    }
+
     /// Whether Midtrack opens its main window on launch after onboarding is done.
     /// Defaults to `false` so it stays quietly in the menu bar.
     public static var openWindowOnLaunch: Bool {
@@ -164,13 +217,46 @@ public enum Prefs {
         set { store.set(newValue, forKey: Key.hasCompletedOnboarding) }
     }
 
-    // MARK: - Which players to leave alone
+    // MARK: - 3-Way App Scope & Players
 
-    /// Players whose sessions are never touched: nothing they publish is jumped,
-    /// and a session from one of them cannot become the baseline.
-    public static var ignoredPlayers: Set<String> {
+    /// Active player filtering mode (`all`, `selected`, `excluded`).
+    /// If unset and legacy `ignoredPlayers` is non-empty, seamlessly defaults to `.excluded`.
+    public static var scopeMode: ScopeMode {
+        get {
+            if let raw = store.string(forKey: Key.appScopeMode),
+               let parsed = ScopeMode(rawValue: raw) {
+                return parsed
+            }
+            return excludedPlayers.isEmpty ? .all : .excluded
+        }
+        set {
+            store.set(newValue.rawValue, forKey: Key.appScopeMode)
+        }
+    }
+
+    /// Allowlist used when `scopeMode == .selected`.
+    public static var selectedPlayers: Set<String> {
+        get { Set(store.stringArray(forKey: Key.selectedPlayersV2) ?? []) }
+        set { store.set(Array(newValue).sorted(), forKey: Key.selectedPlayersV2) }
+    }
+
+    /// Blocklist used when `scopeMode == .excluded` (backed by the existing `ignoredPlayers` key
+    /// so upgrades preserve all previously ignored players automatically).
+    public static var excludedPlayers: Set<String> {
         get { Set(store.stringArray(forKey: Key.ignoredPlayers) ?? []) }
         set { store.set(Array(newValue).sorted(), forKey: Key.ignoredPlayers) }
+    }
+
+    /// Legacy alias for `excludedPlayers`. Setting a non-empty set via this property also
+    /// ensures `scopeMode` is `.excluded` if no explicit scope mode has been chosen yet.
+    public static var ignoredPlayers: Set<String> {
+        get { excludedPlayers }
+        set {
+            excludedPlayers = newValue
+            if store.string(forKey: Key.appScopeMode) == nil {
+                // Leave implicit migration intact so empty -> .all, non-empty -> .excluded.
+            }
+        }
     }
 
     /// Every player seen holding the now-playing session, most recent first.
@@ -191,22 +277,130 @@ public enum Prefs {
         var players = seenPlayers
         players.removeAll { $0 == player }
         seenPlayers = players
-        var ignored = ignoredPlayers
-        if ignored.remove(player) != nil {
-            ignoredPlayers = ignored
+        var excluded = excludedPlayers
+        if excluded.remove(player) != nil {
+            excludedPlayers = excluded
+        }
+        var selected = selectedPlayers
+        if selected.remove(player) != nil {
+            selectedPlayers = selected
+        }
+        clearPlayerRule(for: player)
+    }
+
+    /// Whether `player` is allowed by the active `scopeMode`.
+    public static func isPlayerAllowed(_ player: String?) -> Bool {
+        AppScope.allows(
+            mode: scopeMode,
+            selected: selectedPlayers,
+            excluded: excludedPlayers,
+            player: player
+        )
+    }
+
+    /// Legacy deny-list check (exact match against `excludedPlayers`).
+    public static func ignoresPlayer(_ player: String?) -> Bool {
+        guard let player, !player.isEmpty else { return false }
+        return excludedPlayers.contains(player)
+    }
+
+    // MARK: - Per-App Jump Rules
+
+    public static var playerRules: [String: PlayerRule] {
+        get {
+            guard let data = store.data(forKey: Key.playerRuleOverrides),
+                  let decoded = try? JSONDecoder().decode([String: PlayerRule].self, from: data) else {
+                return [:]
+            }
+            return decoded
+        }
+        set {
+            if newValue.isEmpty {
+                store.removeObject(forKey: Key.playerRuleOverrides)
+            } else if let data = try? JSONEncoder().encode(newValue) {
+                store.set(data, forKey: Key.playerRuleOverrides)
+            }
         }
     }
 
-    /// Whether this session owner is on the deny-list.
-    ///
-    /// A session that reports no player name cannot be matched, so it is never
-    /// ignored: an unknown name must not turn the app into a silent no-op.
-    public static func ignoresPlayer(_ player: String?) -> Bool {
-        guard let player, !player.isEmpty else { return false }
-        return ignoredPlayers.contains(player)
+    public static func playerRule(for player: String?) -> PlayerRule? {
+        guard let player, !player.isEmpty else { return nil }
+        return playerRules[player]
     }
 
-    // MARK: - The rule
+    public static func setPlayerRule(_ rule: PlayerRule, for player: String) {
+        guard !player.isEmpty else { return }
+        var rules = playerRules
+        rules[player] = rule
+        playerRules = rules
+    }
+
+    public static func clearPlayerRule(for player: String) {
+        var rules = playerRules
+        if rules.removeValue(forKey: player) != nil {
+            playerRules = rules
+        }
+    }
+
+    /// Effective jump settings for `player`: its custom rule merged onto global guardrails,
+    /// or the global default when no custom rule exists.
+    public static func configFor(player: String?) -> SeekSettings {
+        PlayerRules.effective(global: settings, override: playerRule(for: player))
+    }
+
+    // MARK: - A-B Loop Rules
+
+    public static var loopRules: [LoopRule] {
+        get {
+            guard let data = store.data(forKey: Key.loopRules),
+                  let decoded = try? JSONDecoder().decode([LoopRule].self, from: data) else {
+                return []
+            }
+            return decoded
+                .filter(LoopRules.isValid)
+                .sorted { lhs, rhs in
+                    if lhs.createdAt != rhs.createdAt {
+                        return lhs.createdAt > rhs.createdAt
+                    }
+                    return lhs.titleQuery.localizedCaseInsensitiveCompare(rhs.titleQuery) == .orderedAscending
+                }
+        }
+        set {
+            let valid = newValue.filter(LoopRules.isValid)
+            if valid.isEmpty {
+                store.removeObject(forKey: Key.loopRules)
+            } else if let data = try? JSONEncoder().encode(valid) {
+                store.set(data, forKey: Key.loopRules)
+            }
+        }
+    }
+
+    public static func upsertLoopRule(_ rule: LoopRule) {
+        guard LoopRules.isValid(rule) else { return }
+        var rules = loopRules
+        if let idx = rules.firstIndex(where: { $0.id == rule.id }) {
+            rules[idx] = rule
+        } else {
+            rules.append(rule)
+        }
+        loopRules = rules
+    }
+
+    public static func setLoopRuleEnabled(id: String, enabled: Bool) {
+        var rules = loopRules
+        guard let idx = rules.firstIndex(where: { $0.id == id }) else { return }
+        guard rules[idx].enabled != enabled else { return }
+        rules[idx].enabled = enabled
+        loopRules = rules
+    }
+
+    public static func deleteLoopRule(id: String) {
+        var rules = loopRules
+        rules.removeAll { $0.id == id }
+        loopRules = rules
+    }
+
+    // MARK: - Global Rule
 
     public static let defaultSettings = SeekSettings(
         mode: .relative,
